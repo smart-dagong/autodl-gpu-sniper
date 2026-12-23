@@ -1500,6 +1500,186 @@
         assertEqual(eng2.getState().running, false, '4090 与 A800 全部满额后窗口自动急停');
       });
 
+      // === Plan 3 Task 2: 多显卡独立规则卡片 UI 与单标签页独立选区隔离测试 ===
+      await test('test_hud_multi_gpu_rules_ui_and_per_tab_region_isolation', () => {
+        const sharedLocal = createMemStorage();
+        const tab1Session = createMemStorage();
+        const tab2Session = createMemStorage();
+        const bus = createMockBroadcastBus();
+
+        const stage1 = document.createElement('div');
+        const stage2 = document.createElement('div');
+        sandbox.appendChild(stage1);
+        sandbox.appendChild(stage2);
+        mountMockCreatePage(stage1, { initialBilling: '包日', initialRegion: '西北B区' });
+        mountMockCreatePage(stage2, { initialBilling: '包日', initialRegion: '重庆A区' });
+
+        let hud1 = api.mountHudPanel(stage1, {
+          root: stage1,
+          configStorage: sharedLocal,
+          tabSessionStorage: tab1Session,
+          quotaStorage: sharedLocal,
+          channel: bus.createChannel('win1'),
+          tabId: 'win1',
+          silentAudio: true
+        });
+        let hud2 = api.mountHudPanel(stage2, {
+          root: stage2,
+          configStorage: sharedLocal,
+          tabSessionStorage: tab2Session,
+          quotaStorage: sharedLocal,
+          channel: bus.createChannel('win2'),
+          tabId: 'win2',
+          silentAudio: true
+        });
+
+        const p1 = stage1.querySelector('#autodl-sniper-hud');
+        const addBtn = p1.querySelector('[data-action="add-gpu-rule"]');
+        assert(addBtn, '应提供【+ 添加显卡目标】按钮');
+        addBtn.click();
+
+        const ruleRows = p1.querySelectorAll('[data-rule-row]');
+        assertEqual(ruleRows.length, 2, '添加后应有 2 条独立显卡规则卡片');
+
+        // 配置第 2 条规则为 A800 | 同机 4 卡 | 需抢 2 台 | 单卡上限 120 元
+        const row2 = ruleRows[1];
+        const r2Model = row2.querySelector('[data-rule-field="gpuModelSelect"]');
+        const r2Count = row2.querySelector('[data-rule-field="requiredGpuCount"]');
+        const r2Orders = row2.querySelector('[data-rule-field="targetOrderCount"]');
+        const r2Price = row2.querySelector('[data-rule-field="maxUnitPrice"]');
+        assert(r2Model && r2Count && r2Orders && r2Price, '第2条规则卡片包含型号/张数/台数/单价控件');
+
+        r2Model.value = 'A800';
+        r2Model.dispatchEvent(new Event('change', { bubbles: true }));
+        r2Count.value = '4';
+        r2Count.dispatchEvent(new Event('change', { bubbles: true }));
+        r2Orders.value = '2';
+        r2Orders.dispatchEvent(new Event('change', { bubbles: true }));
+        r2Price.value = '120';
+        r2Price.dispatchEvent(new Event('input', { bubbles: true }));
+
+        // 窗口 1 仅盯【西北B区】
+        p1.querySelector('[data-action="regions-clear"]').click();
+        p1.querySelector('[data-region-chip="西北B区"]').click();
+        p1.querySelector('[data-action="save-config"]').click();
+
+        // 窗口 2 仅盯【重庆A区】
+        const p2 = stage2.querySelector('#autodl-sniper-hud');
+        p2.querySelector('[data-action="regions-clear"]').click();
+        p2.querySelector('[data-region-chip="重庆A区"]').click();
+        p2.querySelector('[data-action="save-config"]').click();
+
+        // 模拟两个窗口各自按 F5 刷新重新挂载 HUD
+        hud1.destroy();
+        hud2.destroy();
+        hud1 = api.mountHudPanel(stage1, {
+          root: stage1,
+          configStorage: sharedLocal,
+          tabSessionStorage: tab1Session,
+          quotaStorage: sharedLocal,
+          channel: bus.createChannel('win1'),
+          tabId: 'win1',
+          silentAudio: true
+        });
+        hud2 = api.mountHudPanel(stage2, {
+          root: stage2,
+          configStorage: sharedLocal,
+          tabSessionStorage: tab2Session,
+          quotaStorage: sharedLocal,
+          channel: bus.createChannel('win2'),
+          tabId: 'win2',
+          silentAudio: true
+        });
+
+        assertEqual(JSON.stringify(hud1.getConfig().targetRegions), JSON.stringify(['西北B区']), '窗口1刷新后依然独立锁定西北B区');
+        assertEqual(JSON.stringify(hud2.getConfig().targetRegions), JSON.stringify(['重庆A区']), '窗口2刷新后依然独立锁定重庆A区');
+        assertEqual(hud2.getConfig().gpuTargets.length, 2, '窗口2共享两条多显卡目标规则');
+        assertEqual(hud2.getConfig().gpuTargets[1].gpuModel, 'A800');
+        assertEqual(hud2.getConfig().gpuTargets[1].requiredGpuCount, 4);
+        assertEqual(hud2.getConfig().gpuTargets[1].targetOrderCount, 2);
+        assertEqual(hud2.getConfig().gpuTargets[1].maxUnitPrice, 120);
+
+        // 验证单卡配额进度实时徽章与单独重置某张卡的配额
+        hud1.quotaCoordinator.tryClaimQuota(hud1.getConfig().gpuTargets[0], { region: '西北B区', hostName: '101机' });
+        const p2Badges = stage2.querySelectorAll('#autodl-sniper-hud [data-role="rule-quota-badge"]');
+        assert(p2Badges[0].textContent.indexOf('1/1') !== -1, '窗口2实时看到 4090 已完成 1/1');
+        assert(p2Badges[1].textContent.indexOf('0/2') !== -1, '窗口2实时看到 A800 仍为 0/2');
+
+        const resetRow0Btn = stage2.querySelectorAll('#autodl-sniper-hud [data-action="reset-rule-quota"]')[0];
+        resetRow0Btn.click();
+        assertEqual(hud1.quotaCoordinator.getClaimedCount('RTX 4090'), 0, '点击单卡重置后 4090 配额归零可继续抢');
+
+        hud1.destroy();
+        hud2.destroy();
+      });
+
+      await test('test_real_autodl_dom_mtt_s4000_stacked_divs_and_config_fee_footer', async () => {
+        // 100% 复刻用户真实线上截图 DOM：
+        // - 算力型号/显存列为相邻无空格 <div>MTT S4000</div><div>48GB</div> (textContent === "MTT S400048GB")
+        // - GPU型号筛选带斜杠括号 "MTT S4000 (143/728)"
+        // - 价格列上下两行 <div>￥1.86/时</div><div>￥1.96/时</div>
+        // - 底部栏同时包含 "日常费用：￥0.00/日" 与 "配置费用：￥1.86/时" 及按钮 "创建并开机"
+        sandbox.innerHTML =
+          '<div class="real-online-page">' +
+            '<div class="el-form-item"><label class="el-form-item__label">计费方式</label>' +
+              '<label class="el-radio-button is-active"><span class="el-radio-button__inner">按量计费</span></label>' +
+              '<label class="el-radio-button"><span class="el-radio-button__inner">包日</span></label>' +
+            '</div>' +
+            '<div class="el-form-item"><label class="el-form-item__label">选择地区：</label>' +
+              '<div><label class="el-radio-button"><span class="el-radio-button__inner">西北B区</span></label></div>' +
+              '<div><label class="el-radio-button is-active"><span class="el-radio-button__inner">摩尔线程专区</span></label></div>' +
+            '</div>' +
+            '<div class="el-form-item"><label class="el-form-item__label">GPU型号：</label>' +
+              '<label class="el-checkbox is-checked"><span class="el-checkbox__label">全部</span></label>' +
+              '<label class="el-checkbox is-checked"><span class="el-checkbox__label">MTT S4000 (143/728)</span></label>' +
+            '</div>' +
+            '<div class="el-form-item"><label class="el-form-item__label">GPU数量：</label>' +
+              '<label class="el-radio-button is-active"><span class="el-radio-button__inner">1</span></label>' +
+              '<label class="el-radio-button"><span class="el-radio-button__inner">2</span></label>' +
+            '</div>' +
+            '<table class="el-table"><tbody>' +
+              '<tr class="el-table__row">' +
+                '<td><span class="custom-radio-dot"></span><span>064机</span></td>' +
+                '<td><div>MTT S4000</div><div>48GB</div></td>' +
+                '<td><span>2</span> / <span>8</span></td>' +
+                '<td><div>CPU: 15核</div><div>内存: 100GB</div></td>' +
+                '<td>Xeon(R) Gold 6430</td>' +
+                '<td><div>数据盘: 50GB</div><div>可扩容: 100GB</div></td>' +
+                '<td>驱动: 5.2.0-server</td>' +
+                '<td><div class="cur-p">￥1.86/时</div><div class="orig-p">￥1.96/时</div></td>' +
+              '</tr>' +
+            '</tbody></table>' +
+            '<div class="el-form-item"><label class="el-form-item__label">选择镜像：</label>' +
+              '<span class="el-tabs__item is-active">基础镜像</span>' +
+              '<div class="el-select"><input class="el-input__inner" readonly placeholder="请选择框架名称" value="PyTorch" /></div>' +
+            '</div>' +
+            '<div class="bottom-bar">' +
+              '<span>日常费用：<strong>￥0.00</strong>/日</span> ' +
+              '<span>配置费用：<strong>￥1.86</strong>/时</span> ' +
+              '<button type="button" class="el-button el-button--primary" id="real-create-btn"><span>创建并开机</span></button>' +
+            '</div>' +
+          '</div>';
+
+        let createdClicked = 0;
+        sandbox.querySelector('#real-create-btn').addEventListener('click', () => { createdClicked++; });
+
+        const engine = api.createSniperEngine({
+          root: sandbox,
+          quotaCoordinator: api.createMultiTabQuotaCoordinator({ storage: createMemStorage(), tabId: 'real' }),
+          config: {
+            billingType: 'payg',
+            targetRegions: ['摩尔线程专区'],
+            gpuTargets: [
+              { id: 'r1', enabled: true, gpuModel: 'MTT S4000', requiredGpuCount: 1, targetOrderCount: 1, maxUnitPrice: 2 }
+            ]
+          }
+        });
+
+        const res = await engine.step();
+        assertEqual(res, 'ORDERED', '真实线上 DOM 结构下 MTT S4000 应直接命中并点击创建并开机');
+        assertEqual(createdClicked, 1);
+      });
+
       summaryEl.dataset.status = failed === 0 ? 'pass' : 'fail';
       summaryEl.textContent = (failed === 0 ? 'ALL PASS' : 'FAILED') + ' | Passed: ' + passed + ', Failed: ' + failed;
 
