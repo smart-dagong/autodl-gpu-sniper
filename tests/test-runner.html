@@ -954,6 +954,115 @@
         assertEqual(mockNoYear.state.createClickCount, 0);
       });
 
+      // === Visual Multi-Dimensional Config HUD Tests (Plan 2 - Task 2) ===
+      await test('test_hud_visual_controls_regions_gpu_billing_and_price_linkage', () => {
+        mountMockCreatePage(sandbox, {
+          initialBilling: '包日',
+          initialRegion: '西北B区',
+          regions: ['西北企业区', '西北B区', '北京A区', '北京B区', '重庆A区', '内蒙B区'],
+          gpuFilterOptions: ['全部', 'RTX 4090', 'RTX 4090D', 'RTX 3090', 'A100']
+        });
+        const cfgStore = createMemStorage();
+        const lockStore = createMemStorage();
+        const hud = api.mountHudPanel(sandbox, {
+          root: sandbox,
+          configStorage: cfgStore,
+          lockStorage: lockStore,
+          silentAudio: true
+        });
+        const panel = sandbox.querySelector('#autodl-sniper-hud');
+
+        // 1. 大区胶囊多选：默认勾选 4 个 4090 大区，同时自动发现页面上的 北京A区 / 西北企业区
+        const chipNmB = panel.querySelector('[data-region-chip="内蒙B区"]');
+        const chipBjA = panel.querySelector('[data-region-chip="北京A区"]');
+        assert(chipNmB && chipNmB.classList.contains('is-selected'), '默认选中内蒙B区胶囊');
+        assert(chipBjA && !chipBjA.classList.contains('is-selected'), '自动发现页面上的北京A区胶囊且初始未选中');
+        assert(!panel.querySelector('[data-region-chip="全部"]'), '大区胶囊不可混入“全部”');
+
+        // 点击取消内蒙B区，点击选中北京A区
+        chipNmB.click();
+        chipBjA.click();
+        assert(!chipNmB.classList.contains('is-selected'), '取消选中内蒙B区');
+        assert(chipBjA.classList.contains('is-selected'), '点选激活北京A区');
+
+        // 2. 计费方式切换联动：点“按量” -> 单位变 元/时 且单卡上限切到 3.5；点“包月” -> 单位变 元/月 且上限切到 1300
+        const paygBtn = panel.querySelector('[data-billing-opt="payg"]');
+        const monthBtn = panel.querySelector('[data-billing-opt="monthly"]');
+        const unitLabel = panel.querySelector('[data-role="price-unit-label"]');
+        const priceInp = panel.querySelector('[data-field="maxDailyUnitPrice"]');
+        assert(paygBtn && monthBtn && unitLabel, '计费分段按钮与单位标签存在');
+
+        paygBtn.click();
+        assert(unitLabel.textContent.indexOf('元/时') !== -1, '按量计费显示 元/时');
+        assertEqual(Number(priceInp.value), 3.5, '切按量自动填入默认参考上限 3.5');
+
+        monthBtn.click();
+        assert(unitLabel.textContent.indexOf('元/月') !== -1, '包月计费显示 元/月');
+        assertEqual(Number(priceInp.value), 1300, '切包月自动填入默认参考上限 1300');
+
+        // 3. 选显卡 A100 + 点选 4 卡 + 改单卡上限 3000 -> 总上限实时联动为 12000
+        const gpuSelect = panel.querySelector('[data-field="gpuModelSelect"]');
+        const cnt4Btn = panel.querySelector('[data-gpu-count="4"]');
+        assert(gpuSelect && cnt4Btn, '显卡下拉框与卡数点选按钮存在');
+        gpuSelect.value = 'A100';
+        gpuSelect.dispatchEvent(new Event('change', { bubbles: true }));
+        cnt4Btn.click();
+
+        priceInp.value = '3000';
+        priceInp.dispatchEvent(new Event('input', { bubbles: true }));
+        assertEqual(panel.querySelector('[data-role="total-cap"]').textContent.trim(), '12000', '4卡 x 3000 = 12000 总护栏实时联动');
+
+        // 4. 点快捷间隔 2~4s 并保存配置
+        const preset24 = panel.querySelector('[data-interval-preset="2-4"]');
+        assert(preset24, '快捷间隔按钮存在');
+        preset24.click();
+        panel.querySelector('[data-action="save-config"]').click();
+
+        const saved = JSON.parse(cfgStore.getItem(api.STORAGE_CONFIG_KEY));
+        assertEqual(saved.billingType, 'monthly');
+        assertEqual(saved.gpuModel, 'A100');
+        assertEqual(saved.requiredGpuCount, 4);
+        assertEqual(saved.maxUnitPrice, 3000);
+        assertEqual(saved.minIntervalMs, 2000);
+        assertEqual(saved.maxIntervalMs, 4000);
+        assert(saved.targetRegions.indexOf('北京A区') !== -1 && saved.targetRegions.indexOf('内蒙B区') === -1, '保存的大区列表与胶囊一致');
+        hud.destroy();
+      });
+
+      await test('test_hud_blocks_empty_region_selection_and_supports_custom_gpu', () => {
+        mountMockCreatePage(sandbox, { initialBilling: '包日', initialRegion: '西北B区' });
+        const hud = api.mountHudPanel(sandbox, {
+          root: sandbox,
+          configStorage: createMemStorage(),
+          lockStorage: createMemStorage(),
+          silentAudio: true
+        });
+        const panel = sandbox.querySelector('#autodl-sniper-hud');
+
+        // 清空所有大区选择后点击开始挂机 -> 必须阻止空转启动
+        panel.querySelectorAll('[data-region-chip].is-selected').forEach((ch) => ch.click());
+        panel.querySelector('[data-action="toggle-run"]').click();
+        assertEqual(hud.engine.getState().running, false, '未选任何大区时必须阻止启动');
+
+        // 一键恢复 4090 四区
+        const preset4090Btn = panel.querySelector('[data-action="regions-4090"]');
+        assert(preset4090Btn, '仅4090四区快捷按钮存在');
+        preset4090Btn.click();
+        assertEqual(panel.querySelectorAll('[data-region-chip].is-selected').length, 4);
+
+        // 自定义显卡型号输入
+        const gpuSelect = panel.querySelector('[data-field="gpuModelSelect"]');
+        const customInput = panel.querySelector('[data-field="customGpuModel"]');
+        assert(customInput, '自定义显卡输入框存在');
+        gpuSelect.value = '__custom__';
+        gpuSelect.dispatchEvent(new Event('change', { bubbles: true }));
+        customInput.value = 'H20-NVLink';
+        customInput.dispatchEvent(new Event('input', { bubbles: true }));
+        panel.querySelector('[data-action="save-config"]').click();
+        assertEqual(hud.getConfig().gpuModel, 'H20-NVLink');
+        hud.destroy();
+      });
+
       summaryEl.dataset.status = failed === 0 ? 'pass' : 'fail';
       summaryEl.textContent = (failed === 0 ? 'ALL PASS' : 'FAILED') + ' | Passed: ' + passed + ', Failed: ' + failed;
 
