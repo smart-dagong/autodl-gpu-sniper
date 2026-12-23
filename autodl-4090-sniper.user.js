@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         AutoDL 智能多卡监控与自动抢卡助手 (可视化配置版)
 // @namespace    https://www.autodl.com/
-// @version      2.0.2
+// @version      2.1.0
 // @description  在 AutoDL 创建实例页可视化点选目标大区、显卡型号(4090/5090/3090/A100/H800等)、同机卡数、单卡上限、轮询间隔及计费方式(按量/包日/包周/包月/包年)，自动选基础镜像下单开机占卡并持续响铃/Webhook提醒
 // @author       AutoDL GPU Sniper
 // @match        https://www.autodl.com/*
@@ -17,6 +17,9 @@
 
   const STORAGE_LOCK_KEY = '__AUTODL_4090_SNIPER_ORDER_LOCK__';
   const STORAGE_CONFIG_KEY = '__AUTODL_4090_SNIPER_CONFIG_V1__';
+  const STORAGE_QUOTA_KEY = '__AUTODL_SNIPER_QUOTA_LEDGER_V1__';
+  const STORAGE_TAB_REGIONS_KEY = '__AUTODL_SNIPER_TAB_REGIONS_V1__';
+  const BROADCAST_CHANNEL_NAME = '__AUTODL_SNIPER_SYNC_V1__';
 
   const PRICE_NUM_CAPTURE = '(?<![\\d.,])(\\d{1,3}(?:,\\d{3})+(?:\\.\\d+)?|\\d+(?:\\.\\d+)?)(?![\\d,])';
 
@@ -105,7 +108,6 @@
     const c = rawConfig || {};
     const bType = c.billingType && BILLING_MODES[c.billingType] ? c.billingType : 'daily';
     if (c.maxUnitPrice !== undefined && Number.isFinite(Number(c.maxUnitPrice)) && Number(c.maxUnitPrice) > 0) {
-      // 若用户只改了旧字段 maxDailyUnitPrice 而 maxUnitPrice 仍是默认 50，优先尊重旧字段
       if (
         bType === 'daily' &&
         c.maxDailyUnitPrice !== undefined &&
@@ -120,6 +122,316 @@
       return Number(c.maxDailyUnitPrice);
     }
     return BILLING_MODES[bType].defaultCap;
+  }
+
+  function normalizeGpuQuotaKey(gpuModel) {
+    return String(gpuModel || 'RTX 4090')
+      .trim()
+      .replace(/\s+/g, ' ')
+      .replace(/(\d)\s+(D|Ti|SUPER|S|G|M|XT|XTX|NVL)$/i, '$1$2')
+      .toUpperCase();
+  }
+
+  function normalizeGpuTargets(rawConfig) {
+    const cfg = rawConfig || {};
+    const bType = cfg.billingType && BILLING_MODES[cfg.billingType] ? cfg.billingType : 'daily';
+    const fallbackCap = resolveUnitPriceCap(cfg);
+
+    if (Array.isArray(cfg.gpuTargets) && cfg.gpuTargets.length > 0) {
+      return cfg.gpuTargets
+        .map((r, idx) => {
+          if (!r || typeof r !== 'object') return null;
+          const model = String(r.gpuModel || 'RTX 4090').trim() || 'RTX 4090';
+          const count = Math.max(1, Math.round(Number(r.requiredGpuCount) || 1));
+          const orderLimit = Math.max(1, Math.round(Number(r.targetOrderCount) || 1));
+          const caps = Object.assign({}, DEFAULT_PRICE_CAPS, r.priceCapByBilling || {});
+          let unitCap = fallbackCap;
+          if (r.maxUnitPrice !== undefined && Number.isFinite(Number(r.maxUnitPrice)) && Number(r.maxUnitPrice) > 0) {
+            unitCap = Number(r.maxUnitPrice);
+          } else if (r.priceCapByBilling && Number.isFinite(Number(r.priceCapByBilling[bType])) && Number(r.priceCapByBilling[bType]) > 0) {
+            unitCap = Number(r.priceCapByBilling[bType]);
+          }
+          caps[bType] = unitCap;
+          return {
+            id: String(r.id || 'rule-' + (idx + 1)),
+            enabled: r.enabled !== false,
+            gpuModel: model,
+            requiredGpuCount: count,
+            targetOrderCount: orderLimit,
+            maxUnitPrice: unitCap,
+            priceCapByBilling: caps,
+            allow4090D: Boolean(r.allow4090D)
+          };
+        })
+        .filter(Boolean);
+    }
+
+    const singleCaps = Object.assign({}, DEFAULT_PRICE_CAPS, cfg.priceCapByBilling || {});
+    singleCaps[bType] = fallbackCap;
+    return [
+      {
+        id: 'rule-1',
+        enabled: true,
+        gpuModel: String(cfg.gpuModel || 'RTX 4090').trim() || 'RTX 4090',
+        requiredGpuCount: Math.max(1, Math.round(Number(cfg.requiredGpuCount) || 2)),
+        targetOrderCount: Math.max(1, Math.round(Number(cfg.targetOrderCount) || 1)),
+        maxUnitPrice: fallbackCap,
+        priceCapByBilling: singleCaps,
+        allow4090D: Boolean(cfg.allow4090D)
+      }
+    ];
+  }
+
+  function createMultiTabQuotaCoordinator(options) {
+    const opts = options || {};
+    const store = opts.storage || (typeof window !== 'undefined' ? window.localStorage : null);
+    const tabId = String(opts.tabId || 'T' + Math.random().toString(36).slice(2, 6).toUpperCase());
+    const subscribers = new Set();
+
+    let customChannel = opts.channel || null;
+    let unsubCustomChannel = null;
+    let nativeBc = null;
+
+    function notifySubscribers(msg) {
+      subscribers.forEach((fn) => {
+        try {
+          fn(msg);
+        } catch (_) {}
+      });
+    }
+
+    if (customChannel && typeof customChannel.subscribe === 'function') {
+      unsubCustomChannel = customChannel.subscribe((msg) => notifySubscribers(msg));
+    } else if (!opts.storage && typeof BroadcastChannel !== 'undefined') {
+      try {
+        nativeBc = new BroadcastChannel(BROADCAST_CHANNEL_NAME);
+        nativeBc.onmessage = function (ev) {
+          if (ev && ev.data && ev.data.senderTabId !== tabId) {
+            notifySubscribers(ev.data);
+          }
+        };
+      } catch (_) {
+        nativeBc = null;
+      }
+    }
+
+    function onWindowStorage(ev) {
+      if (!ev) return;
+      if (ev.key === STORAGE_QUOTA_KEY) {
+        notifySubscribers({ type: 'STORAGE_QUOTA_SYNC', senderTabId: 'external' });
+      } else if (ev.key === STORAGE_CONFIG_KEY) {
+        notifySubscribers({ type: 'SHARED_CONFIG_UPDATED', senderTabId: 'external' });
+      }
+    }
+    if (!opts.storage && typeof window !== 'undefined' && window.addEventListener) {
+      window.addEventListener('storage', onWindowStorage);
+    }
+
+    function broadcast(payload) {
+      const msg = Object.assign({ senderTabId: tabId, ts: Date.now() }, payload || {});
+      if (customChannel && typeof customChannel.postMessage === 'function') {
+        customChannel.postMessage(msg);
+      } else if (nativeBc) {
+        try {
+          nativeBc.postMessage(msg);
+        } catch (_) {}
+      }
+    }
+
+    function getLedger() {
+      if (!store) return { byGpu: {} };
+      try {
+        const raw = store.getItem(STORAGE_QUOTA_KEY);
+        if (!raw) return { byGpu: {} };
+        const parsed = JSON.parse(raw);
+        if (!parsed || typeof parsed !== 'object' || typeof parsed.byGpu !== 'object') {
+          return { byGpu: {} };
+        }
+        return parsed;
+      } catch (_) {
+        return { byGpu: {} };
+      }
+    }
+
+    function saveLedger(ledger) {
+      if (!store) return;
+      try {
+        ledger.updatedAt = Date.now();
+        store.setItem(STORAGE_QUOTA_KEY, JSON.stringify(ledger));
+      } catch (_) {}
+    }
+
+    function getClaimedCount(gpuModel) {
+      const key = normalizeGpuQuotaKey(gpuModel);
+      const ledger = getLedger();
+      const entry = ledger.byGpu[key];
+      return entry && Number.isFinite(Number(entry.claimedCount)) ? Number(entry.claimedCount) : 0;
+    }
+
+    function isRuleSatisfied(rule) {
+      if (!rule || rule.enabled === false) return true;
+      const limit = Math.max(1, Math.round(Number(rule.targetOrderCount) || 1));
+      return getClaimedCount(rule.gpuModel) >= limit;
+    }
+
+    function getRemainingRules(rules) {
+      return (rules || []).filter((r) => r && r.enabled !== false && !isRuleSatisfied(r));
+    }
+
+    function tryClaimQuota(rule, orderMeta) {
+      const key = normalizeGpuQuotaKey(rule.gpuModel);
+      const limit = Math.max(1, Math.round(Number(rule.targetOrderCount) || 1));
+      const ledger = getLedger();
+      const entry = ledger.byGpu[key] || { gpuModel: rule.gpuModel, claimedCount: 0, orders: [] };
+      const curCount = Number(entry.claimedCount) || 0;
+
+      if (curCount >= limit) {
+        return { ok: false, claimedCount: curCount };
+      }
+
+      const orderId = tabId + '-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6);
+      const record = Object.assign(
+        {
+          orderId,
+          ownerTabId: tabId,
+          lockedAt: Date.now(),
+          acknowledged: false
+        },
+        orderMeta || {}
+      );
+      entry.gpuModel = rule.gpuModel;
+      entry.claimedCount = curCount + 1;
+      entry.orders = Array.isArray(entry.orders) ? entry.orders : [];
+      entry.orders.push(record);
+      ledger.byGpu[key] = entry;
+      saveLedger(ledger);
+
+      const evt = {
+        type: 'QUOTA_CLAIMED',
+        gpuModel: rule.gpuModel,
+        gpuKey: key,
+        claimedCount: entry.claimedCount,
+        targetOrderCount: limit,
+        record
+      };
+      broadcast(evt);
+      notifySubscribers(Object.assign({ senderTabId: tabId, isLocal: true }, evt));
+      return { ok: true, orderId, claimedCount: entry.claimedCount, record };
+    }
+
+    function rollbackClaim(gpuModel, orderId) {
+      const key = normalizeGpuQuotaKey(gpuModel);
+      const ledger = getLedger();
+      const entry = ledger.byGpu[key];
+      if (!entry) return;
+      if (Array.isArray(entry.orders) && orderId) {
+        const beforeLen = entry.orders.length;
+        entry.orders = entry.orders.filter((o) => o && o.orderId !== orderId);
+        if (entry.orders.length < beforeLen) {
+          entry.claimedCount = Math.max(0, (Number(entry.claimedCount) || 1) - 1);
+        }
+      } else {
+        entry.claimedCount = Math.max(0, (Number(entry.claimedCount) || 1) - 1);
+      }
+      ledger.byGpu[key] = entry;
+      saveLedger(ledger);
+      const evt = { type: 'QUOTA_ROLLBACK', gpuModel, gpuKey: key };
+      broadcast(evt);
+      notifySubscribers(Object.assign({ senderTabId: tabId, isLocal: true }, evt));
+    }
+
+    function broadcastInsufficientBalance(detail) {
+      broadcast({ type: 'INSUFFICIENT_BALANCE_PAUSE', detail: detail || '' });
+    }
+
+    function broadcastConfigUpdated() {
+      broadcast({ type: 'SHARED_CONFIG_UPDATED' });
+    }
+
+    function resetModelQuota(gpuModel) {
+      const key = normalizeGpuQuotaKey(gpuModel);
+      const ledger = getLedger();
+      delete ledger.byGpu[key];
+      saveLedger(ledger);
+      const evt = { type: 'QUOTA_RESET', gpuModel, gpuKey: key };
+      broadcast(evt);
+      notifySubscribers(Object.assign({ senderTabId: tabId, isLocal: true }, evt));
+    }
+
+    function resetAll() {
+      saveLedger({ byGpu: {} });
+      const evt = { type: 'QUOTA_RESET', gpuModel: null };
+      broadcast(evt);
+      notifySubscribers(Object.assign({ senderTabId: tabId, isLocal: true }, evt));
+    }
+
+    function getUnacknowledgedOrders() {
+      const ledger = getLedger();
+      const list = [];
+      Object.keys(ledger.byGpu || {}).forEach((k) => {
+        const orders = (ledger.byGpu[k] && ledger.byGpu[k].orders) || [];
+        orders.forEach((o) => {
+          if (o && !o.acknowledged) list.push(o);
+        });
+      });
+      list.sort((a, b) => (b.lockedAt || 0) - (a.lockedAt || 0));
+      return list;
+    }
+
+    function acknowledgeOrders() {
+      const ledger = getLedger();
+      Object.keys(ledger.byGpu || {}).forEach((k) => {
+        const orders = (ledger.byGpu[k] && ledger.byGpu[k].orders) || [];
+        orders.forEach((o) => {
+          if (o) o.acknowledged = true;
+        });
+      });
+      saveLedger(ledger);
+      broadcast({ type: 'ORDERS_ACKNOWLEDGED' });
+    }
+
+    function subscribe(fn) {
+      if (typeof fn !== 'function') return function () {};
+      subscribers.add(fn);
+      return function () {
+        subscribers.delete(fn);
+      };
+    }
+
+    function destroy() {
+      subscribers.clear();
+      if (unsubCustomChannel) {
+        unsubCustomChannel();
+        unsubCustomChannel = null;
+      }
+      if (nativeBc) {
+        try {
+          nativeBc.close();
+        } catch (_) {}
+        nativeBc = null;
+      }
+      if (!opts.storage && typeof window !== 'undefined' && window.removeEventListener) {
+        window.removeEventListener('storage', onWindowStorage);
+      }
+    }
+
+    return {
+      tabId,
+      getLedger,
+      getClaimedCount,
+      isRuleSatisfied,
+      getRemainingRules,
+      tryClaimQuota,
+      rollbackClaim,
+      broadcastInsufficientBalance,
+      broadcastConfigUpdated,
+      resetModelQuota,
+      resetAll,
+      getUnacknowledgedOrders,
+      acknowledgeOrders,
+      subscribe,
+      destroy
+    };
   }
 
   function escapeHtml(str) {
@@ -161,8 +473,15 @@
     'V100'
   ]);
 
-  function loadSavedConfig(storage) {
+  function loadSavedConfig(storage, tabSessionStorage) {
     const store = storage || (typeof window !== 'undefined' ? window.localStorage : null);
+    const tabStore =
+      tabSessionStorage !== undefined
+        ? tabSessionStorage
+        : !storage && typeof window !== 'undefined'
+        ? window.sessionStorage
+        : null;
+
     const base = {
       billingType: DEFAULT_CONFIG.billingType,
       gpuModel: DEFAULT_CONFIG.gpuModel,
@@ -171,67 +490,102 @@
       maxUnitPrice: DEFAULT_CONFIG.maxUnitPrice,
       maxDailyUnitPrice: DEFAULT_CONFIG.maxDailyUnitPrice,
       priceCapByBilling: Object.assign({}, DEFAULT_PRICE_CAPS),
+      gpuTargets: null,
       minIntervalMs: DEFAULT_CONFIG.minIntervalMs,
       maxIntervalMs: DEFAULT_CONFIG.maxIntervalMs,
       backoffMs: DEFAULT_CONFIG.backoffMs,
       allow4090D: DEFAULT_CONFIG.allow4090D,
       webhookUrl: DEFAULT_CONFIG.webhookUrl
     };
-    if (!store) return base;
-    try {
-      const raw = store.getItem(STORAGE_CONFIG_KEY);
-      if (!raw) return base;
-      const parsed = JSON.parse(raw);
-      if (!parsed || typeof parsed !== 'object') return base;
-      if (parsed.billingType && BILLING_MODES[parsed.billingType]) {
-        base.billingType = parsed.billingType;
-      }
-      if (typeof parsed.gpuModel === 'string' && parsed.gpuModel.trim()) {
-        base.gpuModel = parsed.gpuModel.trim();
-      }
-      if (Array.isArray(parsed.targetRegions) && parsed.targetRegions.length > 0) {
-        base.targetRegions = parsed.targetRegions.map((s) => String(s).trim()).filter(Boolean);
-      }
-      if (Number.isFinite(Number(parsed.requiredGpuCount)) && Number(parsed.requiredGpuCount) >= 1) {
-        base.requiredGpuCount = Math.round(Number(parsed.requiredGpuCount));
-      }
-      if (parsed.priceCapByBilling && typeof parsed.priceCapByBilling === 'object') {
-        Object.keys(BILLING_MODES).forEach((k) => {
-          const v = Number(parsed.priceCapByBilling[k]);
-          if (Number.isFinite(v) && v > 0) {
-            base.priceCapByBilling[k] = v;
+    if (store) {
+      try {
+        const raw = store.getItem(STORAGE_CONFIG_KEY);
+        if (raw) {
+          const parsed = JSON.parse(raw);
+          if (parsed && typeof parsed === 'object') {
+            if (parsed.billingType && BILLING_MODES[parsed.billingType]) {
+              base.billingType = parsed.billingType;
+            }
+            if (typeof parsed.gpuModel === 'string' && parsed.gpuModel.trim()) {
+              base.gpuModel = parsed.gpuModel.trim();
+            }
+            if (Array.isArray(parsed.targetRegions) && parsed.targetRegions.length > 0) {
+              base.targetRegions = parsed.targetRegions.map((s) => String(s).trim()).filter(Boolean);
+            }
+            if (Number.isFinite(Number(parsed.requiredGpuCount)) && Number(parsed.requiredGpuCount) >= 1) {
+              base.requiredGpuCount = Math.round(Number(parsed.requiredGpuCount));
+            }
+            if (parsed.priceCapByBilling && typeof parsed.priceCapByBilling === 'object') {
+              Object.keys(BILLING_MODES).forEach((k) => {
+                const v = Number(parsed.priceCapByBilling[k]);
+                if (Number.isFinite(v) && v > 0) {
+                  base.priceCapByBilling[k] = v;
+                }
+              });
+            }
+            const savedUnit = Number(parsed.maxUnitPrice !== undefined ? parsed.maxUnitPrice : parsed.maxDailyUnitPrice);
+            if (Number.isFinite(savedUnit) && savedUnit > 0) {
+              base.maxUnitPrice = savedUnit;
+              base.maxDailyUnitPrice = savedUnit;
+              base.priceCapByBilling[base.billingType] = savedUnit;
+            } else {
+              base.maxUnitPrice = base.priceCapByBilling[base.billingType];
+              base.maxDailyUnitPrice = base.maxUnitPrice;
+            }
+            if (Array.isArray(parsed.gpuTargets) && parsed.gpuTargets.length > 0) {
+              base.gpuTargets = normalizeGpuTargets(Object.assign({}, base, { gpuTargets: parsed.gpuTargets }));
+            }
+            if (Number.isFinite(Number(parsed.minIntervalMs)) && Number(parsed.minIntervalMs) >= 300) {
+              base.minIntervalMs = Math.round(Number(parsed.minIntervalMs));
+            }
+            if (Number.isFinite(Number(parsed.maxIntervalMs)) && Number(parsed.maxIntervalMs) >= base.minIntervalMs) {
+              base.maxIntervalMs = Math.round(Number(parsed.maxIntervalMs));
+            }
+            base.allow4090D = Boolean(parsed.allow4090D);
+            base.webhookUrl = String(parsed.webhookUrl || '').trim();
           }
-        });
-      }
-      const savedUnit = Number(parsed.maxUnitPrice !== undefined ? parsed.maxUnitPrice : parsed.maxDailyUnitPrice);
-      if (Number.isFinite(savedUnit) && savedUnit > 0) {
-        base.maxUnitPrice = savedUnit;
-        base.maxDailyUnitPrice = savedUnit;
-        base.priceCapByBilling[base.billingType] = savedUnit;
-      } else {
-        base.maxUnitPrice = base.priceCapByBilling[base.billingType];
-        base.maxDailyUnitPrice = base.maxUnitPrice;
-      }
-      if (Number.isFinite(Number(parsed.minIntervalMs)) && Number(parsed.minIntervalMs) >= 300) {
-        base.minIntervalMs = Math.round(Number(parsed.minIntervalMs));
-      }
-      if (Number.isFinite(Number(parsed.maxIntervalMs)) && Number(parsed.maxIntervalMs) >= base.minIntervalMs) {
-        base.maxIntervalMs = Math.round(Number(parsed.maxIntervalMs));
-      }
-      base.allow4090D = Boolean(parsed.allow4090D);
-      base.webhookUrl = String(parsed.webhookUrl || '').trim();
-      return base;
-    } catch (_) {
-      return base;
+        }
+      } catch (_) {}
     }
+
+    if (!base.gpuTargets) {
+      base.gpuTargets = normalizeGpuTargets(base);
+    }
+
+    // 单窗口独立大区会话覆盖：开 4 个标签页各自盯 1 个区时，刷新页面保持本标签页自己的大区不被其他窗口覆盖
+    if (tabStore) {
+      try {
+        const rawTabRegs = tabStore.getItem(STORAGE_TAB_REGIONS_KEY);
+        if (rawTabRegs) {
+          const tabRegs = JSON.parse(rawTabRegs);
+          if (Array.isArray(tabRegs) && tabRegs.length > 0) {
+            base.targetRegions = tabRegs.map((s) => String(s).trim()).filter(Boolean);
+          }
+        }
+      } catch (_) {}
+    }
+
+    return base;
   }
 
-  function saveConfigToStorage(cfg, storage) {
+  function saveConfigToStorage(cfg, storage, tabSessionStorage) {
     const store = storage || (typeof window !== 'undefined' ? window.localStorage : null);
-    if (!store) return;
-    try {
-      store.setItem(STORAGE_CONFIG_KEY, JSON.stringify(cfg));
-    } catch (_) {}
+    const tabStore =
+      tabSessionStorage !== undefined
+        ? tabSessionStorage
+        : !storage && typeof window !== 'undefined'
+        ? window.sessionStorage
+        : null;
+    if (store) {
+      try {
+        store.setItem(STORAGE_CONFIG_KEY, JSON.stringify(cfg));
+      } catch (_) {}
+    }
+    if (tabStore && Array.isArray(cfg.targetRegions)) {
+      try {
+        tabStore.setItem(STORAGE_TAB_REGIONS_KEY, JSON.stringify(cfg.targetRegions));
+      } catch (_) {}
+    }
   }
 
   function matchTargetRegion(tabText, targetRegions) {
@@ -311,7 +665,28 @@
     return parsePriceByBilling(text, 'daily');
   }
 
-  const TOTAL_KEYWORD_RE = /(?:费用合计|应付金额|实付金额|总费用|总价|总计|合计|应付|实付|需付)/g;
+  // 递归提取元素文本，在相邻块级/子元素边界自动插入空格，彻底避免 <div>MTT S4000</div><div>48GB</div> 粘连成 "MTT S400048GB"
+  function extractSpacedText(node) {
+    if (!node) return '';
+    if (node.nodeType === 3) {
+      return node.nodeValue || '';
+    }
+    if (node.nodeType !== 1) {
+      return '';
+    }
+    if (!node.childNodes || node.childNodes.length === 0) {
+      return node.textContent || '';
+    }
+    const chunks = [];
+    for (let i = 0; i < node.childNodes.length; i++) {
+      const sub = extractSpacedText(node.childNodes[i]);
+      if (sub) chunks.push(sub);
+    }
+    return chunks.join(' ').replace(/\s+/g, ' ').trim();
+  }
+
+  // 真实 AutoDL 底部栏并列显示“日常费用：¥0.00/日”与“配置费用：¥1.86/时”，必须锁定“配置费用”等算力合计词并排除“日常费用”
+  const TOTAL_KEYWORD_RE = /(?:配置费用|算力费用|实例费用|费用合计|应付金额|实付金额|总费用|总价|总计|合计|应付|实付|需付)/g;
   const TOTAL_AMOUNT_RE = new RegExp(
     '(?:￥|¥|RMB)\\s*' + PRICE_NUM_CAPTURE + '|' + PRICE_NUM_CAPTURE + '\\s*元',
     'i'
@@ -332,12 +707,15 @@
     if (!text) return null;
     const s = String(text);
     const targetSlice = extractAfterTotalKeyword(s);
+    const m = targetSlice.match(TOTAL_AMOUNT_RE);
     const mode = BILLING_MODES[billingType || 'daily'];
-    if (mode && mode.conflictFooterUnit.test(targetSlice)) {
+    if (!m) {
       return null;
     }
-    const m = targetSlice.match(TOTAL_AMOUNT_RE);
-    if (!m) return null;
+    const unitWindow = targetSlice.slice(0, m.index + m[0].length + 14);
+    if (mode && mode.conflictFooterUnit.test(unitWindow)) {
+      return null;
+    }
     const rawNum = m[1] || m[2];
     const val = parseFloat(String(rawNum).replace(/,/g, ''));
     if (!Number.isFinite(val) || val <= 0) return null;
@@ -352,21 +730,17 @@
     if (rowEl.getAttribute && rowEl.getAttribute('aria-disabled') === 'true') {
       return true;
     }
-    const rowText = (rowEl.textContent || '').trim();
+    const rowText = extractSpacedText(rowEl);
     if (/(?:不可租|租期不足|已售罄|维护中)/.test(rowText)) {
       return true;
     }
-    const radioWrap = rowEl.querySelector('.el-radio, .el-checkbox');
-    if (radioWrap && radioWrap.classList.contains('is-disabled')) {
+    const radioWrap = rowEl.querySelector('.el-radio, .el-checkbox, [class*="radio"]');
+    if (radioWrap && (radioWrap.classList.contains('is-disabled') || radioWrap.classList.contains('disabled'))) {
       return true;
     }
     const input = rowEl.querySelector('input[type="radio"], input[type="checkbox"]');
     if (input) {
       return Boolean(input.disabled);
-    }
-    // 没有任何可勾选单选控件的主机行视为不可选中行
-    if (!radioWrap) {
-      return true;
     }
     return false;
   }
@@ -385,7 +759,7 @@
     }
 
     const cells = Array.from(rowEl.querySelectorAll('td'));
-    const texts = cells.length > 0 ? cells.map((td) => (td.textContent || '').trim()) : [(rowEl.textContent || '').trim()];
+    const texts = cells.length > 0 ? cells.map((td) => extractSpacedText(td)) : [extractSpacedText(rowEl)];
     const fullText = texts.join(' | ');
 
     if (!matchGpuModel(fullText, { gpuModel: cfg.gpuModel, allow4090D: cfg.allow4090D })) {
@@ -742,16 +1116,35 @@
     return merged;
   }
 
+  function isRegionOptionNode(el, rawTxt) {
+    if (!el) return false;
+    const cleanTxt = String(rawTxt !== undefined ? rawTxt : el.textContent || '')
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (!cleanTxt || cleanTxt === '全部' || cleanTxt.length > 14) return false;
+    if (/(?:计费|按量|包日|包周|包月|包年|基础镜像|社区镜像|我的镜像)/.test(cleanTxt)) return false;
+    const row = el.closest && el.closest('.region-section, .el-form-item, .form-row');
+    if (row && !row.querySelector('table, .el-table')) {
+      if (row.classList.contains('region-section') || /(?:选择地区|地区\s*[:：]?)/.test(row.textContent || '')) {
+        return true;
+      }
+    }
+    return /(?:西北|北京|重庆|内蒙|广东|佛山|芜湖|上海|南京|宿迁|贵阳|成都|专区|企业区|[A-Z]区)/.test(cleanTxt);
+  }
+
   function createSniperEngine(options) {
     const opts = options || {};
     const root = opts.root || (typeof document !== 'undefined' ? document : null);
     let config = mergeEngineConfig(DEFAULT_CONFIG, opts.config);
+    const quotaCoordinator = opts.quotaCoordinator || null;
     const breaker = opts.breaker || createCircuitBreaker();
     const onLog = typeof opts.onLog === 'function' ? opts.onLog : function () {};
     const onSuccess = typeof opts.onSuccess === 'function' ? opts.onSuccess : function () {};
+    const onOrderRollback = typeof opts.onOrderRollback === 'function' ? opts.onOrderRollback : function () {};
     const onStateChange = typeof opts.onStateChange === 'function' ? opts.onStateChange : function () {};
 
     let stepInFlight = false;
+    let stoppedByPeerClaim = false;
     const state = {
       pollCount: 0,
       currentRegion: '',
@@ -759,9 +1152,17 @@
       nextDelayMs: computeJitterDelay(config.minIntervalMs, config.maxIntervalMs)
     };
 
+    function isEngineFullyLocked() {
+      if (quotaCoordinator) {
+        const rules = normalizeGpuTargets(config).filter((r) => r.enabled !== false);
+        return rules.length > 0 && quotaCoordinator.getRemainingRules(rules).length === 0;
+      }
+      return breaker.isLocked();
+    }
+
     function emitState(action) {
       state.lastAction = action;
-      onStateChange(Object.assign({}, state, { running: timer.isRunning(), locked: breaker.isLocked() }));
+      onStateChange(Object.assign({}, state, { running: timer.isRunning(), locked: isEngineFullyLocked() }));
     }
 
     function updateConfig(patch) {
@@ -816,10 +1217,10 @@
       for (let i = 0; i < candidates.length; i++) {
         const el = candidates[i];
         if (el.closest && el.closest('#autodl-sniper-hud')) continue;
+        if (el.closest && el.closest('table, .el-table')) continue;
         const txt = (el.textContent || '').replace(/\s+/g, ' ').trim();
         if (!txt) continue;
-        const isRegionLike = /(?:西北|北京|重庆|内蒙|广东|芜湖|上海|南京|专区|企业区|[A-Z]区)/.test(txt);
-        if (isRegionLike && isOptionActive(el)) {
+        if (isRegionOptionNode(el, txt) && isOptionActive(el)) {
           activeAnyRegionText = txt;
         }
         const matchedName = matchTargetRegion(txt, config.targetRegions);
@@ -838,54 +1239,123 @@
       return { ordered, activeAnyRegionText };
     }
 
+    function collectGpuFilterItems() {
+      const filterRows = Array.from(root.querySelectorAll('.gpu-filter-section, .el-form-item, .form-row')).filter((row) => {
+        if (row.closest && row.closest('#autodl-sniper-hud')) return false;
+        if (row.querySelector('table, .el-table')) return false;
+        if (row.classList.contains('gpu-filter-section')) return true;
+        return /(?:GPU\s*类型|GPU\s*型号|显卡型号|显卡类型)/i.test(row.textContent || '');
+      });
+      if (filterRows.length > 0) {
+        const scopedItems = [];
+        filterRows.forEach((r) => {
+          Array.from(r.querySelectorAll('.el-checkbox, .el-radio-button, .gpu-filter-btn')).forEach((el) => {
+            if (scopedItems.indexOf(el) === -1) scopedItems.push(el);
+          });
+        });
+        return scopedItems;
+      }
+      return Array.from(root.querySelectorAll('.el-checkbox, .el-radio-button, .gpu-filter-btn')).filter((el) => {
+        if (el.closest && el.closest('#autodl-sniper-hud')) return false;
+        if (el.closest && el.closest('table, .el-table')) return false;
+        return true;
+      });
+    }
+
     // 返回是否触发了筛选项变更（触发变更时需等待下一拍表格刷新）
-    function findGpuFilterButtons() {
-      const items = Array.from(root.querySelectorAll('.el-checkbox, .el-radio-button, .gpu-filter-btn'));
-      const targetModel = String(config.gpuModel || 'RTX 4090').trim();
+    function findGpuFilterButtons(activeRule) {
+      const items = collectGpuFilterItems();
+      const targetModel = String((activeRule && activeRule.gpuModel) || config.gpuModel || 'RTX 4090').trim();
+      const ruleAllow4090D = activeRule ? Boolean(activeRule.allow4090D) : Boolean(config.allow4090D);
       let primaryBtn = null;
       let btn4090D = null;
       let fallbackToggleBtn = null;
+      let totalModelCount = 0;
+      const otherCheckedBoxes = [];
 
       for (let i = 0; i < items.length; i++) {
         const el = items[i];
-        if (el.closest && el.closest('#autodl-sniper-hud')) continue;
-        if (el.closest && el.closest('table, .el-table')) continue;
         const rawTxt = readCleanNodeText(el);
         const cleanLabel = rawTxt
-          .replace(/\s*[\(（\[]\d+[\)）\]]\s*$/, '')
+          .replace(/\s*[\(（\[][\d\s\/]+[\)）\]]\s*$/, '')
           .trim();
         if (!cleanLabel) continue;
         if (cleanLabel === '全部') {
           if (!isControlDisabled(el)) fallbackToggleBtn = el;
           continue;
         }
-        if (matchGpuModel(cleanLabel, { gpuModel: targetModel, allow4090D: false })) {
+        totalModelCount++;
+        const isPrimary = matchGpuModel(cleanLabel, { gpuModel: targetModel, allow4090D: false });
+        const is4090D = /^RTX\s*4090\s*D$/i.test(cleanLabel);
+        if (isPrimary) {
           primaryBtn = el;
-        } else if (/^RTX\s*4090\s*D$/i.test(cleanLabel)) {
+        } else if (is4090D) {
           btn4090D = el;
         }
+        const allowedAs4090D = is4090D && /4090$/i.test(targetModel) && ruleAllow4090D;
+        if (!isPrimary && !allowedAs4090D && el.classList.contains('el-checkbox') && !isControlDisabled(el) && isOptionActive(el)) {
+          otherCheckedBoxes.push(el);
+        }
       }
-      return { primaryBtn, btn4090D, fallbackToggleBtn, targetModel };
+      return { primaryBtn, btn4090D, fallbackToggleBtn, targetModel, totalModelCount, otherCheckedBoxes };
     }
 
-    function syncGpuModelFilter() {
-      const { primaryBtn, btn4090D, targetModel } = findGpuFilterButtons();
+    function syncGpuModelFilter(remainingRules) {
+      const rules = Array.isArray(remainingRules) && remainingRules.length > 0 ? remainingRules : normalizeGpuTargets(config);
+      // 当同时监控 >= 2 种不同型号的显卡时（如同时抢 RTX 4090 + A800），优先切到“全部”一次扫出所有卡型主机
+      if (rules.length >= 2) {
+        const { fallbackToggleBtn } = findGpuFilterButtons(rules[0]);
+        if (fallbackToggleBtn && !isOptionActive(fallbackToggleBtn)) {
+          triggerClick(fallbackToggleBtn);
+          return true;
+        }
+        return false;
+      }
+
+      const singleRule = rules[0];
+      const ruleAllow4090D = singleRule ? Boolean(singleRule.allow4090D) : Boolean(config.allow4090D);
+      const initial = findGpuFilterButtons(singleRule);
+
+      // 若当前大区根本没有该未满额显卡的筛选项（例如 4090 已抢满剩 A800，而当前区只有 4090 且此前被勾选），自动切回“全部”避免死卡在旧型号上
+      if (!initial.primaryBtn) {
+        if (initial.otherCheckedBoxes.length > 0 && initial.fallbackToggleBtn && !isOptionActive(initial.fallbackToggleBtn)) {
+          triggerClick(initial.fallbackToggleBtn);
+          return true;
+        }
+        return false;
+      }
 
       let changed = false;
-      if (primaryBtn && !isControlDisabled(primaryBtn) && !isOptionActive(primaryBtn)) {
-        triggerClick(primaryBtn);
+      if (!isControlDisabled(initial.primaryBtn) && !isOptionActive(initial.primaryBtn)) {
+        triggerClick(initial.primaryBtn);
         changed = true;
       }
+      const afterPrimary = changed ? findGpuFilterButtons(singleRule) : initial;
       if (
-        /4090$/i.test(targetModel) &&
-        config.allow4090D &&
-        btn4090D &&
-        btn4090D.classList.contains('el-checkbox') &&
-        !isControlDisabled(btn4090D) &&
-        !isOptionActive(btn4090D)
+        /4090$/i.test(afterPrimary.targetModel) &&
+        ruleAllow4090D &&
+        afterPrimary.btn4090D &&
+        afterPrimary.btn4090D.classList.contains('el-checkbox') &&
+        !isControlDisabled(afterPrimary.btn4090D) &&
+        !isOptionActive(afterPrimary.btn4090D)
       ) {
-        triggerClick(btn4090D);
+        triggerClick(afterPrimary.btn4090D);
         changed = true;
+      }
+
+      // 重新读取最新 DOM：在多选 checkbox 组中若仍有已满额/非目标旧型号残留勾选（且页面存在 >=2 种具体卡型），取消旧型号勾选
+      const latest = changed ? findGpuFilterButtons(singleRule) : afterPrimary;
+      if (
+        latest.totalModelCount >= 2 &&
+        latest.otherCheckedBoxes.length > 0 &&
+        !(latest.fallbackToggleBtn && isOptionActive(latest.fallbackToggleBtn))
+      ) {
+        latest.otherCheckedBoxes.forEach((cb) => {
+          if (isOptionActive(cb)) {
+            triggerClick(cb);
+            changed = true;
+          }
+        });
       }
       return changed;
     }
@@ -900,42 +1370,42 @@
 
     // 当只选了 1 个监控大区时，点击已激活的同一个单选按钮不会触发 Vue/Element UI 的 change 请求；
     // 通过借道同组相邻地区瞬切回目标区（无邻区时降级 Toggle GPU 筛选或计费按钮），强制刷新 GPU 类型库存与主机列表
-    async function forceRefreshSingleRegion(onlyTargetTab, bType) {
-      // 1. 首选：借同父容器下的相邻地区单选按钮瞬切回唯一目标区（同时刷新 GPU 类型栏余量 + 主机列表）
-      const parentGroup = onlyTargetTab.el && onlyTargetTab.el.parentElement;
-      if (parentGroup) {
-        const siblingRegions = Array.from(
-          parentGroup.querySelectorAll('.el-radio-button, .el-tabs__item, .region-item')
-        ).filter((el) => {
-          if (el === onlyTargetTab.el || isControlDisabled(el) || isOptionActive(el)) return false;
-          const txt = readCleanNodeText(el);
-          return /(?:西北|北京|重庆|内蒙|广东|芜湖|上海|南京|专区|企业区|[A-Z]区)/.test(txt);
-        });
-        if (siblingRegions.length > 0) {
-          triggerClick(siblingRegions[0]);
-          await waitLoadingSettled(65, 250);
-          const refreshedOrdered = findTargetRegionTabs().ordered;
-          const backTab = refreshedOrdered.find((t) => t.name === onlyTargetTab.name) || refreshedOrdered[0];
-          triggerClick((backTab && backTab.el) || onlyTargetTab.el);
-          await waitLoadingSettled(55, 240);
-          syncGpuModelFilter();
-          return 'REGION_BOUNCE';
-        }
+    async function forceRefreshSingleRegion(onlyTargetTab, bType, remainingRules) {
+      const activeRules = Array.isArray(remainingRules) && remainingRules.length > 0 ? remainingRules : normalizeGpuTargets(config);
+      // 1. 首选：借页面上任意其他未禁用的地区单选按钮瞬切回唯一目标区（兼容两排地区分行布局，同时刷新 GPU 类型栏余量 + 主机列表）
+      const allPageRegionBtns = Array.from(
+        root.querySelectorAll('.el-radio-button, .el-tabs__item, .region-item')
+      ).filter((el) => {
+        if (el.closest && el.closest('#autodl-sniper-hud')) return false;
+        if (el.closest && el.closest('table, .el-table')) return false;
+        if (el === onlyTargetTab.el || isControlDisabled(el) || isOptionActive(el)) return false;
+        const txt = readCleanNodeText(el);
+        return isRegionOptionNode(el, txt);
+      });
+      if (allPageRegionBtns.length > 0) {
+        triggerClick(allPageRegionBtns[0]);
+        await waitLoadingSettled(65, 250);
+        const refreshedOrdered = findTargetRegionTabs().ordered;
+        const backTab = refreshedOrdered.find((t) => t.name === onlyTargetTab.name) || refreshedOrdered[0];
+        triggerClick((backTab && backTab.el) || onlyTargetTab.el);
+        await waitLoadingSettled(55, 240);
+        syncGpuModelFilter(activeRules);
+        return 'REGION_BOUNCE';
       }
 
       // 2. 次选（页面仅 1 个地区按钮时）：切换 GPU 类型筛选（切“全部”或取消复选框后再勾回目标 GPU）
-      const gpuBtns = findGpuFilterButtons();
+      const gpuBtns = findGpuFilterButtons(activeRules[0]);
       if (gpuBtns.primaryBtn && !isControlDisabled(gpuBtns.primaryBtn) && isOptionActive(gpuBtns.primaryBtn)) {
         if (gpuBtns.fallbackToggleBtn && !isOptionActive(gpuBtns.fallbackToggleBtn)) {
           triggerClick(gpuBtns.fallbackToggleBtn);
           await waitLoadingSettled(55, 200);
-          syncGpuModelFilter();
+          syncGpuModelFilter(activeRules);
           return 'GPU_FILTER_TOGGLE';
         }
         if (gpuBtns.primaryBtn.classList.contains('el-checkbox')) {
           triggerClick(gpuBtns.primaryBtn);
           await waitLoadingSettled(55, 200);
-          syncGpuModelFilter();
+          syncGpuModelFilter(activeRules);
           return 'GPU_CHECKBOX_TOGGLE';
         }
       }
@@ -966,7 +1436,7 @@
       for (let i = 0; i < candidates.length; i++) {
         const sec = candidates[i];
         if (sec.closest && sec.closest('#autodl-sniper-hud')) continue;
-        if (sec.querySelector('table.el-table')) continue;
+        if (sec.querySelector('table, .el-table')) continue;
         const txt = (sec.textContent || '').trim();
         if (txt.indexOf('GPU数量') !== -1 || txt.indexOf('卡数') !== -1) {
           return sec;
@@ -978,7 +1448,7 @@
         const lb = labels[i];
         if (lb.closest && lb.closest('#autodl-sniper-hud')) continue;
         if (lb.children.length === 0 && /^(?:GPU数量|卡数)[:：]?$/.test((lb.textContent || '').trim())) {
-          if (lb.parentElement && !lb.parentElement.querySelector('table.el-table')) {
+          if (lb.parentElement && !lb.parentElement.querySelector('table, .el-table')) {
             return lb.parentElement;
           }
         }
@@ -986,10 +1456,19 @@
       return null;
     }
 
-    function selectAndVerifyGpuAmount(amount) {
+    async function selectAndVerifyGpuAmount(amount) {
       const targetStr = String(amount);
       const sec = findGpuAmountSection();
       if (!sec) return false;
+
+      function checkAmountActive() {
+        const refreshedSec = findGpuAmountSection() || sec;
+        const refreshedCtrls = Array.from(refreshedSec.querySelectorAll('.el-radio-button, .el-radio'));
+        return refreshedCtrls.some((c) => {
+          const ct = (c.textContent || '').replace(/\s+/g, '').trim();
+          return (ct === targetStr || ct === targetStr + '卡') && isOptionActive(c) && !isControlDisabled(c);
+        });
+      }
 
       // 仅匹配真正的单选按钮控件（不含裸 span），严防误点分页器或禁用子 span
       const controls = Array.from(sec.querySelectorAll('.el-radio-button, .el-radio'));
@@ -1003,14 +1482,12 @@
           if (!isOptionActive(ctrl)) {
             triggerClick(ctrl);
           }
-          // 回读最新 DOM 校验 2 卡选项确实已激活
-          const refreshedSec = findGpuAmountSection() || sec;
-          const refreshedCtrls = Array.from(refreshedSec.querySelectorAll('.el-radio-button, .el-radio'));
-          const verified = refreshedCtrls.some((c) => {
-            const ct = (c.textContent || '').replace(/\s+/g, '').trim();
-            return (ct === targetStr || ct === targetStr + '卡') && isOptionActive(c) && !isControlDisabled(c);
-          });
-          return verified;
+          if (checkAmountActive()) {
+            return true;
+          }
+          // 等待真实 Vue nextTick 异步渲染 .is-active 类名后再回读校验
+          await sleep(30);
+          return checkAmountActive();
         }
       }
 
@@ -1030,23 +1507,43 @@
       for (let i = 0; i < sections.length; i++) {
         const sec = sections[i];
         if (sec.closest && sec.closest('#autodl-sniper-hud')) continue;
-        if (sec.querySelector('table.el-table')) continue;
+        if (sec.querySelector('table, .el-table')) continue;
         const txt = (sec.textContent || '').trim();
-        if (txt.indexOf('基础镜像') !== -1 || /(?:^|\s)镜像(?:\s|[:：])/.test(txt)) {
-          const inps = Array.from(sec.querySelectorAll('input.el-input__inner, input.base-image-input, input[type="text"], input:not([type])'));
+        if (txt.indexOf('基础镜像') !== -1 || txt.indexOf('选择镜像') !== -1 || /(?:^|\s)镜像(?:\s|[:：])/.test(txt)) {
+          const inps = Array.from(
+            sec.querySelectorAll('input.el-input__inner, input.base-image-input, input[type="text"], input:not([type])')
+          ).filter((inp) => isElVisible(inp, root));
           if (inps.length > 0) return inps;
         }
       }
       return Array.from(root.querySelectorAll('input.el-input__inner, input')).filter((inp) => {
         if (inp.closest && inp.closest('#autodl-sniper-hud')) return false;
+        if (!isElVisible(inp, root)) return false;
         const ph = (inp.getAttribute('placeholder') || '') + ' ' + (inp.className || '');
-        return /(?:框架|镜像|CUDA|base-image)/i.test(ph);
+        return /(?:框架|镜像|CUDA|MUSA|Python|base-image)/i.test(ph);
       });
     }
 
     function areImageInputsFilled() {
       const inps = findImageSectionInputs();
       return inps.length > 0 && inps.every((inp) => Boolean((inp.value || '').trim()));
+    }
+
+    async function openDropdownOnce(inputEl, scope, getMenusFn, excludedMenus) {
+      if (!inputEl) return [];
+      // 单次点击 input（事件自然冒泡到外层 .el-select 触发 toggleMenu，严禁连点 .el-select + input 导致一开一关抵消！）
+      triggerClick(inputEl);
+      await sleep(60);
+      let fresh = getMenusFn().filter((m) => !excludedMenus || !excludedMenus.has(m));
+      if (fresh.length === 0) {
+        const wrapper = inputEl.closest && inputEl.closest('.el-select, .el-cascader');
+        if (wrapper && wrapper !== inputEl) {
+          triggerClick(wrapper);
+          await sleep(60);
+          fresh = getMenusFn().filter((m) => !excludedMenus || !excludedMenus.has(m));
+        }
+      }
+      return fresh.length > 0 ? fresh : getMenusFn();
     }
 
     async function ensureBaseImageSelected() {
@@ -1067,75 +1564,106 @@
       }
 
       const imageInputs = findImageSectionInputs();
-      if (imageInputs.length > 0) {
-        triggerClick(imageInputs[0]);
-        await sleep(50);
+      if (imageInputs.length === 0) {
+        return false;
       }
 
       const searchRoots = root === document || !document ? [root] : [root, document];
+      const usedSelectMenus = new Set();
+
+      // 先单次点击第 1 个镜像输入框展开下拉面板
+      triggerClick(imageInputs[0]);
+      await sleep(65);
+
       for (let r = 0; r < searchRoots.length; r++) {
         const scope = searchRoots[r];
-        const getVisibleMenus = () =>
-          Array.from(scope.querySelectorAll('.el-cascader-menu__list, .el-select-dropdown__list')).filter((m) =>
-            isElVisible(m, scope)
-          );
+        const getCascaderMenus = () =>
+          Array.from(scope.querySelectorAll('.el-cascader-menu__list')).filter((m) => isElVisible(m, scope));
+        const getSelectMenus = () =>
+          Array.from(scope.querySelectorAll('.el-select-dropdown__list')).filter((m) => isElVisible(m, scope));
 
-        const menus = getVisibleMenus();
-        if (menus.length === 0) continue;
-
-        const firstItems = Array.from(menus[0].querySelectorAll('.el-cascader-node, .el-select-dropdown__item')).filter(
-          (n) => !isControlDisabled(n)
-        );
-        const pytorchItem =
-          firstItems.find((n) => /PyTorch/i.test(n.textContent || '')) ||
-          firstItems.find((n) => /Miniconda|Ubuntu/i.test(n.textContent || '')) ||
-          firstItems[0];
-        if (pytorchItem) {
-          triggerClick(pytorchItem);
-          await sleep(50);
-        }
-
-        const refreshedMenus = getVisibleMenus();
-        if (refreshedMenus[1]) {
-          const verItems = Array.from(refreshedMenus[1].querySelectorAll('.el-cascader-node, .el-select-dropdown__item')).filter(
-            (n) => !isControlDisabled(n)
-          );
-          if (verItems[0]) {
-            triggerClick(verItems[0]);
-            await sleep(50);
+        let cascaders = getCascaderMenus();
+        let selects = getSelectMenus();
+        if (cascaders.length === 0 && selects.length === 0 && r === 0) {
+          const wrap0 = imageInputs[0].closest && imageInputs[0].closest('.el-select, .el-cascader');
+          if (wrap0 && wrap0 !== imageInputs[0]) {
+            triggerClick(wrap0);
+            await sleep(65);
+            cascaders = getCascaderMenus();
+            selects = getSelectMenus();
           }
         }
+        if (cascaders.length === 0 && selects.length === 0) continue;
 
-        const refreshedMenus2 = getVisibleMenus();
-        if (refreshedMenus2[2]) {
-          const cudaItems = Array.from(refreshedMenus2[2].querySelectorAll('.el-cascader-node, .el-select-dropdown__item')).filter(
+        // 分支 A：级联菜单 (.el-cascader-menu__list 三列同屏展开)
+        if (cascaders.length > 0) {
+          const firstItems = Array.from(cascaders[0].querySelectorAll('.el-cascader-node, .el-select-dropdown__item')).filter(
             (n) => !isControlDisabled(n)
           );
-          const preferredCuda = cudaItems.find((n) => /12\./.test(n.textContent || '')) || cudaItems[0];
-          if (preferredCuda) {
-            triggerClick(preferredCuda);
-            await sleep(40);
+          const pytorchItem =
+            firstItems.find((n) => /PyTorch/i.test(n.textContent || '')) ||
+            firstItems.find((n) => /Miniconda|Ubuntu/i.test(n.textContent || '')) ||
+            firstItems[0];
+          if (pytorchItem) {
+            triggerClick(pytorchItem);
+            await sleep(50);
+          }
+
+          const cas1 = getCascaderMenus();
+          if (cas1[1]) {
+            const verItems = Array.from(cas1[1].querySelectorAll('.el-cascader-node, .el-select-dropdown__item')).filter(
+              (n) => !isControlDisabled(n)
+            );
+            if (verItems[0]) {
+              triggerClick(verItems[0]);
+              await sleep(50);
+            }
+          }
+
+          const cas2 = getCascaderMenus();
+          if (cas2[2]) {
+            const cudaItems = Array.from(cas2[2].querySelectorAll('.el-cascader-node, .el-select-dropdown__item')).filter(
+              (n) => !isControlDisabled(n)
+            );
+            const preferredCuda = cudaItems.find((n) => /12\./.test(n.textContent || '')) || cudaItems[0];
+            if (preferredCuda) {
+              triggerClick(preferredCuda);
+              await sleep(40);
+            }
+          }
+          break;
+        }
+
+        // 分支 B：真实 AutoDL 3 个独立 <el-select>（框架 / 版本 / CUDA或MUSA），逐个单次点击打开并跳过正在渐隐关闭的旧菜单
+        const menu0 = selects[selects.length - 1];
+        if (menu0) {
+          usedSelectMenus.add(menu0);
+          const items0 = Array.from(menu0.querySelectorAll('.el-select-dropdown__item')).filter((n) => !isControlDisabled(n));
+          const fwItem =
+            items0.find((n) => /PyTorch/i.test(n.textContent || '')) ||
+            items0.find((n) => /Miniconda|Ubuntu/i.test(n.textContent || '')) ||
+            items0[0];
+          if (fwItem) {
+            triggerClick(fwItem);
+            await sleep(60);
           }
         }
 
         const latestInputs = findImageSectionInputs();
-        if (latestInputs.length >= 3) {
-          for (let idx = 1; idx < 3; idx++) {
-            if (!(latestInputs[idx].value || '').trim()) {
-              triggerClick(latestInputs[idx]);
-              await sleep(60);
-              const dropdowns = getVisibleMenus();
-              const lastMenu = dropdowns[dropdowns.length - 1];
-              if (lastMenu) {
-                const optsList = Array.from(lastMenu.querySelectorAll('.el-select-dropdown__item')).filter(
-                  (n) => !isControlDisabled(n)
-                );
-                const preferred =
-                  idx === 2 ? optsList.find((n) => /12\./.test(n.textContent || '')) || optsList[0] : optsList[0];
-                if (preferred) {
-                  triggerClick(preferred);
-                  await sleep(50);
-                }
+        for (let idx = 1; idx < latestInputs.length; idx++) {
+          if (!(latestInputs[idx].value || '').trim()) {
+            const freshMenus = await openDropdownOnce(latestInputs[idx], scope, getSelectMenus, usedSelectMenus);
+            const targetMenu = freshMenus[freshMenus.length - 1];
+            if (targetMenu) {
+              usedSelectMenus.add(targetMenu);
+              const optsList = Array.from(targetMenu.querySelectorAll('.el-select-dropdown__item')).filter(
+                (n) => !isControlDisabled(n)
+              );
+              const preferred =
+                idx === 2 ? optsList.find((n) => /12\./.test(n.textContent || '')) || optsList[0] : optsList[0];
+              if (preferred) {
+                triggerClick(preferred);
+                await sleep(60);
               }
             }
           }
@@ -1152,17 +1680,24 @@
         (el) => !(el.closest && el.closest('#autodl-sniper-hud'))
       );
 
+      function hasKeywordAndValueOrPlaceholder(str) {
+        if (!str || str.length > 220) return false;
+        TOTAL_KEYWORD_RE.lastIndex = 0;
+        if (!TOTAL_KEYWORD_RE.test(str)) return false;
+        const afterKw = extractAfterTotalKeyword(str);
+        // 关键词右侧必须包含金额数字或异步占位符 "--"，跳过独立的纯标签叶子 <span>配置费用：</span>
+        return /(?:￥|¥|RMB|\d|--)/i.test(afterKw);
+      }
+
       let bestText = '';
       for (let i = 0; i < candidates.length; i++) {
         const el = candidates[i];
         const txt = (el.textContent || '').replace(/\s+/g, ' ').trim();
-        TOTAL_KEYWORD_RE.lastIndex = 0;
-        if (!TOTAL_KEYWORD_RE.test(txt) || txt.length > 180) continue;
-        const childHasKeyword = Array.from(el.children || []).some((ch) => {
-          TOTAL_KEYWORD_RE.lastIndex = 0;
-          return TOTAL_KEYWORD_RE.test(ch.textContent || '');
-        });
-        if (!childHasKeyword) {
+        if (!hasKeywordAndValueOrPlaceholder(txt)) continue;
+        const childHasFullPair = Array.from(el.children || []).some((ch) =>
+          hasKeywordAndValueOrPlaceholder((ch.textContent || '').replace(/\s+/g, ' ').trim())
+        );
+        if (!childHasFullPair) {
           bestText = txt;
           break;
         }
@@ -1173,7 +1708,11 @@
         return { hasFooterNode: false, unitMismatch: false, price: null };
       }
       const afterKeyword = extractAfterTotalKeyword(bestText);
-      if (mode.conflictFooterUnit.test(afterKeyword)) {
+      const amtMatch = afterKeyword.match(TOTAL_AMOUNT_RE);
+      const unitCheckSlice = amtMatch
+        ? afterKeyword.slice(0, amtMatch.index + amtMatch[0].length + 14)
+        : afterKeyword.slice(0, 28);
+      if (mode.conflictFooterUnit.test(unitCheckSlice)) {
         return { hasFooterNode: true, unitMismatch: true, price: null };
       }
       const p = parseTotalOrderPrice(bestText, mode.key);
@@ -1201,12 +1740,12 @@
         for (let i = 0; i < errMsgs.length; i++) {
           if (!isElVisible(errMsgs[i], scopes[s])) continue;
           const errTxt = (errMsgs[i].textContent || '').trim();
+          if (!errTxt) continue;
           if (/(?:余额不足|请先充值)/.test(errTxt)) {
             return { status: 'INSUFFICIENT_BALANCE', message: errTxt };
           }
-          if (/(?:请选择镜像|库存不足|已被抢|无可用|失败)/.test(errTxt)) {
-            return { status: 'ORDER_ERROR', message: errTxt };
-          }
+          // 点击创建后弹出的任何可见 .el-message--error（如“空闲GPU数量不足”、“该主机暂不可租”等）均视为后端拒单
+          return { status: 'ORDER_ERROR', message: errTxt };
         }
 
         const boxes = Array.from(scopes[s].querySelectorAll('.el-message-box, .el-dialog'));
@@ -1219,7 +1758,8 @@
           }
           const btns = Array.from(box.querySelectorAll('button, .el-button--primary'));
           const okBtn = btns.find((b) => /^(?:确定|确认|立即创建|确认支付)$/.test((b.textContent || '').replace(/\s+/g, '').trim()));
-          if (okBtn) {
+          if (okBtn && !box.getAttribute('data-sniper-confirmed')) {
+            box.setAttribute('data-sniper-confirmed', '1');
             triggerClick(okBtn);
             return { status: 'CONFIRMED' };
           }
@@ -1228,13 +1768,38 @@
       return { status: 'OK' };
     }
 
+    async function observePostCreateOutcome(createBtn) {
+      let deadline = Date.now() + 200;
+      const hardMax = Date.now() + 750;
+      while (Date.now() < deadline) {
+        await sleep(35);
+        const check = inspectAndConfirmPostCreate();
+        if (check.status === 'INSUFFICIENT_BALANCE' || check.status === 'ORDER_ERROR') {
+          return check;
+        }
+        if (check.status === 'CONFIRMED') {
+          // 点击了二次确认弹窗发出真实创建请求后，重新开启观察期等待后端响应
+          deadline = Math.min(hardMax, Date.now() + 200);
+          continue;
+        }
+        const btnLoading = Boolean(createBtn && createBtn.classList && createBtn.classList.contains('is-loading'));
+        if ((btnLoading || hasLoadingMask()) && deadline < hardMax) {
+          deadline = Math.min(hardMax, Date.now() + 140);
+        }
+      }
+      return inspectAndConfirmPostCreate();
+    }
+
     async function step() {
       if (stepInFlight) {
         return 'STEP_IN_FLIGHT';
       }
       stepInFlight = true;
       try {
-        if (breaker.isLocked()) {
+        const allActiveRules = normalizeGpuTargets(config).filter((r) => r.enabled !== false);
+        const remainingRules = quotaCoordinator ? quotaCoordinator.getRemainingRules(allActiveRules) : allActiveRules;
+
+        if (quotaCoordinator ? remainingRules.length === 0 : breaker.isLocked()) {
           timer.stop();
           emitState('LOCKED');
           return 'LOCKED';
@@ -1246,7 +1811,7 @@
         const rateMsg = checkRateLimitMessage();
         if (rateMsg) {
           state.nextDelayMs = Number(config.backoffMs) || 5000;
-          onLog('⏳ 检测到频繁提示（' + rateMsg + '），退避 ' + (state.nextDelayMs / 1000).toFixed(1) + 's 后恢复 1~2s 扫描', 'warn');
+          onLog('⏳ 检测到频繁提示（' + rateMsg + '），退避 ' + (state.nextDelayMs / 1000).toFixed(1) + 's 后恢复扫描', 'warn');
           emitState('BACKOFF_RATE_LIMIT');
           return 'BACKOFF_RATE_LIMIT';
         }
@@ -1258,7 +1823,6 @@
 
         const bType = config.billingType && BILLING_MODES[config.billingType] ? config.billingType : 'daily';
         const billingMode = BILLING_MODES[bType];
-        const unitCap = resolveUnitPriceCap(config);
         const billingLookup = findBillingOption(bType);
 
         if (!billingLookup.el) {
@@ -1303,24 +1867,37 @@
           return 'ROTATED_REGION';
         }
 
-        // 若显卡筛选刚刚发生点击切换，等待下一拍表格异步更新后再扫描
-        if (syncGpuModelFilter()) {
-          onLog('已自动勾选【' + (config.gpuModel || 'RTX 4090') + '】筛选，等待列表刷新...', 'info');
+        if (syncGpuModelFilter(remainingRules)) {
+          const filterDesc = remainingRules.length >= 2 ? '全部(多卡同时监控)' : remainingRules[0].gpuModel;
+          onLog('已自动切换【' + filterDesc + '】筛选，等待列表刷新...', 'info');
           emitState('SWITCHED_GPU_FILTER');
           return 'SWITCHED_GPU_FILTER';
         }
 
         const rows = Array.from(root.querySelectorAll('tr.el-table__row'));
         const candidates = [];
-        for (let i = 0; i < rows.length; i++) {
-          const ev = evaluateHostRow(rows[i], config, true);
-          if (ev.matched) {
-            candidates.push({ index: i, row: rows[i], evalResult: ev });
+        for (let rIdx = 0; rIdx < remainingRules.length; rIdx++) {
+          const rule = remainingRules[rIdx];
+          const ruleEvalCfg = Object.assign({}, config, {
+            gpuModel: rule.gpuModel,
+            requiredGpuCount: rule.requiredGpuCount,
+            maxUnitPrice: rule.maxUnitPrice,
+            maxDailyUnitPrice: rule.maxUnitPrice,
+            allow4090D: Boolean(rule.allow4090D)
+          });
+          for (let i = 0; i < rows.length; i++) {
+            const ev = evaluateHostRow(rows[i], ruleEvalCfg, true);
+            if (ev.matched) {
+              candidates.push({ rulePriority: rIdx, rule, index: i, row: rows[i], evalResult: ev });
+            }
           }
         }
 
         if (candidates.length > 0) {
           candidates.sort((a, b) => {
+            if (a.rulePriority !== b.rulePriority) {
+              return a.rulePriority - b.rulePriority;
+            }
             if (a.evalResult.unitPrice !== b.evalResult.unitPrice) {
               return a.evalResult.unitPrice - b.evalResult.unitPrice;
             }
@@ -1328,9 +1905,12 @@
           });
 
           const best = candidates[0];
+          const matchedRule = best.rule;
           const hostMeta = best.evalResult;
           onLog(
-            '🎯 命中！【' +
+            '🎯 命中【' +
+              matchedRule.gpuModel +
+              '】！【' +
               (state.currentRegion || '目标区') +
               ' - ' +
               hostMeta.hostName +
@@ -1341,19 +1921,21 @@
               '/' +
               billingMode.shortUnit +
               '，准备锁定 ' +
-              config.requiredGpuCount +
+              matchedRule.requiredGpuCount +
               ' 卡！',
             'success'
           );
 
-          const radioEl = best.row.querySelector('.el-radio, input[type="radio"]');
-          triggerClick(radioEl || best.row);
+          const rowClickTarget =
+            best.row.querySelector('.el-radio, input[type="radio"], td:first-child [class*="radio"], td:first-child .cell, td:first-child') ||
+            best.row;
+          triggerClick(rowClickTarget);
           await sleep(30);
 
-          if (!selectAndVerifyGpuAmount(config.requiredGpuCount)) {
+          if (!(await selectAndVerifyGpuAmount(matchedRule.requiredGpuCount))) {
             onLog(
               '🛑 安全中止：未能将 GPU 数量切换为 ' +
-                config.requiredGpuCount +
+                matchedRule.requiredGpuCount +
                 ' 卡（可能该主机刚被抢走或不支持该卡数），跳过！',
               'error'
             );
@@ -1370,7 +1952,7 @@
           }
           await sleep(30);
 
-          const maxTotalBudget = Number(unitCap) * Number(config.requiredGpuCount);
+          const maxTotalBudget = Number(matchedRule.maxUnitPrice) * Number(matchedRule.requiredGpuCount);
           const footerCheck = readFooterTotalPrice(bType);
           if (footerCheck.unitMismatch) {
             onLog('🛑 安全拦截：底部结算计费单位与所选【' + billingMode.fullLabel + '】不一致，已中止提交！', 'error');
@@ -1398,42 +1980,103 @@
             const orderRecord = {
               region: state.currentRegion || '目标区',
               hostName: hostMeta.hostName,
-              gpuModel: config.gpuModel || 'RTX 4090',
+              gpuModel: matchedRule.gpuModel,
               billingType: bType,
               billingLabel: billingMode.fullLabel,
               shortUnit: billingMode.shortUnit,
               unitPrice: hostMeta.unitPrice,
               dailyPrice: hostMeta.unitPrice,
-              gpuCount: config.requiredGpuCount,
-              totalPrice: footerCheck.price !== null ? footerCheck.price : hostMeta.unitPrice * config.requiredGpuCount,
+              gpuCount: matchedRule.requiredGpuCount,
+              totalPrice: footerCheck.price !== null ? footerCheck.price : hostMeta.unitPrice * matchedRule.requiredGpuCount,
               webhookSent: Boolean(config.webhookUrl)
             };
-            if (!breaker.tryAcquire(orderRecord)) {
+
+            let claimedOrderId = null;
+            if (quotaCoordinator) {
+              const claim = quotaCoordinator.tryClaimQuota(matchedRule, orderRecord);
+              if (!claim.ok) {
+                onLog('ℹ️ 【' + matchedRule.gpuModel + '】刚刚已在其他窗口抢满配额，跳过重复下单！', 'info');
+                if (quotaCoordinator.getRemainingRules(allActiveRules).length === 0) {
+                  timer.stop();
+                  emitState('LOCKED');
+                  return 'LOCKED';
+                }
+                emitState('PEER_PARTIAL_CLAIM');
+                return 'PEER_PARTIAL_CLAIM';
+              }
+              claimedOrderId = claim.orderId;
+            } else if (!breaker.tryAcquire(orderRecord)) {
               timer.stop();
               emitState('LOCKED');
               return 'LOCKED';
             }
 
             triggerClick(createBtn);
-            await sleep(60);
-            const postCheck = inspectAndConfirmPostCreate();
+            const postCheck = await observePostCreateOutcome(createBtn);
 
             if (postCheck.status === 'INSUFFICIENT_BALANCE') {
-              breaker.reset();
+              if (quotaCoordinator) {
+                quotaCoordinator.rollbackClaim(matchedRule.gpuModel, claimedOrderId);
+                quotaCoordinator.broadcastInsufficientBalance(postCheck.message);
+              } else {
+                breaker.reset();
+              }
               timer.stop();
               onLog('🛑 下单失败：账户余额不足，已暂停挂机，请充值后重新点击【开始挂机】！', 'error');
               emitState('ABORTED_INSUFFICIENT_BALANCE');
               return 'ABORTED_INSUFFICIENT_BALANCE';
             }
             if (postCheck.status === 'ORDER_ERROR') {
-              breaker.reset();
-              onLog('⚠️ 提交被拒（' + (postCheck.message || '库存变动') + '），已自动解锁继续扫描下一区', 'warn');
+              if (quotaCoordinator) {
+                quotaCoordinator.rollbackClaim(matchedRule.gpuModel, claimedOrderId);
+              } else {
+                breaker.reset();
+              }
+              onLog('⚠️ 提交被拒（' + (postCheck.message || '库存变动') + '），已回退配额继续扫描下一区', 'warn');
               emitState('ORDER_REJECTED_RETRY');
               return 'ORDER_REJECTED_RETRY';
             }
 
-            timer.stop();
-            setTimeout(inspectAndConfirmPostCreate, 350);
+            const stillRemaining = quotaCoordinator ? quotaCoordinator.getRemainingRules(allActiveRules) : [];
+            const wasPollingBeforeStop = timer.isRunning();
+            if (!quotaCoordinator || stillRemaining.length === 0) {
+              timer.stop();
+            }
+
+            // 针对极慢网络(>200ms~1000ms)延迟弹出的后端报错补充守护：若页面仍在 /create 且报错则补偿回退配额并停铃
+            let lateRolledBack = false;
+            const guardLateFailure = () => {
+              if (lateRolledBack) return;
+              if (typeof window !== 'undefined' && window.location && /^\/console\/instance/.test(window.location.pathname || '')) {
+                return;
+              }
+              const lateCheck = inspectAndConfirmPostCreate();
+              if (lateCheck.status === 'INSUFFICIENT_BALANCE' || lateCheck.status === 'ORDER_ERROR') {
+                lateRolledBack = true;
+                if (quotaCoordinator) {
+                  quotaCoordinator.rollbackClaim(matchedRule.gpuModel, claimedOrderId);
+                  if (lateCheck.status === 'INSUFFICIENT_BALANCE') {
+                    quotaCoordinator.broadcastInsufficientBalance(lateCheck.message);
+                  }
+                } else {
+                  breaker.reset();
+                }
+                onOrderRollback(lateCheck);
+                if (lateCheck.status === 'INSUFFICIENT_BALANCE') {
+                  timer.stop();
+                  onLog('🛑 延迟响应：账户余额不足，已回退配额并停止响铃！', 'error');
+                  emitState('ABORTED_INSUFFICIENT_BALANCE');
+                } else {
+                  onLog('⚠️ 延迟响应提交被拒（' + (lateCheck.message || '库存变动') + '），已补偿回退配额！', 'warn');
+                  if (wasPollingBeforeStop && !timer.isRunning()) {
+                    timer.start(() => state.nextDelayMs);
+                  }
+                  emitState('ORDER_REJECTED_RETRY');
+                }
+              }
+            };
+            setTimeout(guardLateFailure, 450);
+            setTimeout(guardLateFailure, 1000);
 
             onLog(
               '🎉 已下单开机占卡！【' +
@@ -1459,22 +2102,13 @@
           }
         }
 
+        const waitingSummary = remainingRules.map((r) => r.requiredGpuCount + 'x ' + r.gpuModel).join(' / ');
+
         if (orderedTabs.length === 1) {
           const singleTab = orderedTabs[0];
-          await forceRefreshSingleRegion(singleTab, bType);
+          await forceRefreshSingleRegion(singleTab, bType, remainingRules);
           state.currentRegion = singleTab.name;
-          onLog(
-            '[' +
-              state.pollCount +
-              '] 【' +
-              singleTab.name +
-              '】无达标 ' +
-              config.requiredGpuCount +
-              'x ' +
-              (config.gpuModel || 'RTX 4090') +
-              ' -> 已强制刷新当前区库存与 GPU 类型',
-            'info'
-          );
+          onLog('[' + state.pollCount + '] 【' + singleTab.name + '】无达标 (' + waitingSummary + ') -> 已强制刷新当前区库存与 GPU 类型', 'info');
           emitState('ROTATED_REGION');
           return 'ROTATED_REGION';
         }
@@ -1489,11 +2123,9 @@
               state.pollCount +
               '] ' +
               (orderedTabs[activeTargetIdx] ? orderedTabs[activeTargetIdx].name : '当前区') +
-              ' 无达标 ' +
-              config.requiredGpuCount +
-              'x ' +
-              (config.gpuModel || 'RTX 4090') +
-              ' -> 切【' +
+              ' 无达标 (' +
+              waitingSummary +
+              ') -> 切【' +
               nextTab.name +
               '】',
             'info'
@@ -1511,9 +2143,72 @@
 
     const timer = createWorkerTimer(step);
 
+    let unsubCoordinator = null;
+    if (quotaCoordinator && typeof quotaCoordinator.subscribe === 'function') {
+      unsubCoordinator = quotaCoordinator.subscribe((msg) => {
+        if (!msg || msg.isLocal) return;
+        if (msg.type === 'QUOTA_CLAIMED' || msg.type === 'STORAGE_QUOTA_SYNC') {
+          const activeRules = normalizeGpuTargets(config).filter((r) => r.enabled !== false);
+          const rem = quotaCoordinator.getRemainingRules(activeRules);
+          if (activeRules.length > 0 && rem.length === 0) {
+            const wasRunning = timer.isRunning();
+            if (wasRunning) {
+              stoppedByPeerClaim = true;
+            }
+            timer.stop();
+            if (wasRunning) {
+              const peerInfo =
+                msg.record && msg.record.region
+                  ? '【' + msg.record.region + ' - ' + (msg.record.hostName || '') + '】'
+                  : '其他窗口';
+              onLog('🛑 ' + peerInfo + '已完成目标显卡抢购，本窗口所有任务均已达标，自动急停！', 'success');
+            }
+            emitState('STOPPED_BY_PEER');
+          } else if (stoppedByPeerClaim && !timer.isRunning() && rem.length > 0) {
+            stoppedByPeerClaim = false;
+            timer.start(() => state.nextDelayMs);
+            onLog('🔄 检测到未满额目标恢复（其他窗口回退或配额更新），本窗口自动恢复轮询！', 'info');
+            emitState('RUNNING');
+          } else if (msg.type === 'QUOTA_CLAIMED' && timer.isRunning()) {
+            onLog(
+              '✅ 其他窗口已抢到 1 台【' +
+                msg.gpuModel +
+                '】，本窗口继续监控未满额目标：【' +
+                rem.map((r) => r.gpuModel).join(' / ') +
+                '】',
+              'info'
+            );
+            emitState('PEER_PARTIAL_CLAIM');
+          }
+        } else if (msg.type === 'INSUFFICIENT_BALANCE_PAUSE') {
+          stoppedByPeerClaim = false;
+          if (timer.isRunning()) {
+            timer.stop();
+            onLog('🛑 其他窗口下单检测到账户余额不足，本窗口已同步暂停，请充值后再启动！', 'error');
+            emitState('ABORTED_INSUFFICIENT_BALANCE');
+          }
+        } else if (msg.type === 'QUOTA_ROLLBACK') {
+          const activeRules = normalizeGpuTargets(config).filter((r) => r.enabled !== false);
+          const rem = quotaCoordinator.getRemainingRules(activeRules);
+          if (stoppedByPeerClaim && !timer.isRunning() && rem.length > 0) {
+            stoppedByPeerClaim = false;
+            timer.start(() => state.nextDelayMs);
+            onLog('🔄 其他窗口预占提交未成交并回退了配额，本窗口自动恢复轮询抢卡！', 'info');
+            emitState('RUNNING');
+          } else {
+            emitState('IDLE');
+          }
+        } else if (msg.type === 'QUOTA_RESET') {
+          stoppedByPeerClaim = false;
+          emitState('IDLE');
+        }
+      });
+    }
+
     function start() {
-      if (breaker.isLocked()) {
-        onLog('🔒 防重复下单锁已激活，如需再次抢卡请先点【重置防重锁】', 'warn');
+      stoppedByPeerClaim = false;
+      if (isEngineFullyLocked()) {
+        onLog('🔒 当前所有目标显卡均已抢满配额（防重锁生效），如需继续抢请先重置对应显卡配额！', 'warn');
         emitState('LOCKED');
         return;
       }
@@ -1523,7 +2218,12 @@
         return;
       }
       const bMode = BILLING_MODES[config.billingType] || BILLING_MODES.daily;
-      const cap = resolveUnitPriceCap(config);
+      const remRules = quotaCoordinator
+        ? quotaCoordinator.getRemainingRules(normalizeGpuTargets(config))
+        : normalizeGpuTargets(config);
+      const ruleSummary = remRules
+        .map((r) => r.requiredGpuCount + 'x ' + r.gpuModel + '(<=￥' + r.maxUnitPrice + ')')
+        .join(', ');
       onLog(
         '🚀 启动 ' +
           (config.minIntervalMs / 1000).toFixed(1) +
@@ -1531,16 +2231,10 @@
           (config.maxIntervalMs / 1000).toFixed(1) +
           's 轮询：[' +
           config.targetRegions.join(' / ') +
-          '] 同机 >=' +
-          config.requiredGpuCount +
-          'x ' +
-          (config.gpuModel || 'RTX 4090') +
-          ' | ' +
+          '] | ' +
           bMode.fullLabel +
-          ' <=' +
-          cap +
-          ' ' +
-          bMode.unitText,
+          ' | 目标: ' +
+          ruleSummary,
         'info'
       );
       timer.start(() => state.nextDelayMs);
@@ -1549,17 +2243,27 @@
     }
 
     function stop() {
+      stoppedByPeerClaim = false;
       timer.stop();
       onLog('⏸ 已暂停挂机轮询', 'info');
       emitState('PAUSED');
+    }
+
+    function destroy() {
+      timer.stop();
+      if (unsubCoordinator) {
+        unsubCoordinator();
+        unsubCoordinator = null;
+      }
     }
 
     return {
       step,
       start,
       stop,
+      destroy,
       updateConfig,
-      getState: () => Object.assign({}, state, { running: timer.isRunning(), locked: breaker.isLocked() })
+      getState: () => Object.assign({}, state, { running: timer.isRunning(), locked: isEngineFullyLocked() })
     };
   }
 
@@ -1758,8 +2462,9 @@
       const nodes = Array.from(engineRoot.querySelectorAll('.region-section .el-radio-button, .region-item, .el-radio-button, .el-tabs__item'));
       nodes.forEach((el) => {
         if (el.closest && el.closest('#autodl-sniper-hud')) return;
+        if (el.closest && el.closest('table, .el-table')) return;
         const txt = (el.textContent || '').replace(/\s+/g, ' ').trim();
-        if (/(?:西北|北京|重庆|内蒙|广东|芜湖|上海|南京|专区|企业区|[A-Z]区)/.test(txt) && !/(?:计费|按量|包日|包周|包月|包年)/.test(txt)) {
+        if (isRegionOptionNode(el, txt)) {
           addRegion(txt);
         }
       });
@@ -1774,7 +2479,7 @@
     const list = [];
     function addGpu(name) {
       const clean = String(name || '')
-        .replace(/\s*[\(（]\d+[\)）]\s*$/, '')
+        .replace(/\s*[\(（\[][\d\s\/]+[\)）\]]\s*$/, '')
         .replace(/\s+/g, ' ')
         .trim();
       if (!clean || clean === '全部' || clean.length > 26) return;
@@ -1790,13 +2495,13 @@
       const rows = Array.from(engineRoot.querySelectorAll('.gpu-filter-section, .el-form-item, .form-row'));
       rows.forEach((row) => {
         if (row.closest && row.closest('#autodl-sniper-hud')) return;
-        if (row.querySelector('table.el-table')) return;
+        if (row.querySelector('table, .el-table')) return;
         const rowTxt = (row.textContent || '').trim();
         if (!/(?:GPU\s*类型|GPU\s*型号|显卡型号|显卡类型)/i.test(rowTxt) && !row.classList.contains('gpu-filter-section')) {
           return;
         }
         const opts = Array.from(row.querySelectorAll('.el-checkbox, .el-radio-button, .gpu-filter-btn'));
-        opts.forEach((el) => addGpu(el.textContent || ''));
+        opts.forEach((el) => addGpu(extractSpacedText(el)));
       });
     }
     return list;
@@ -1807,26 +2512,33 @@
     const hostContainer = container || (typeof document !== 'undefined' ? document.body : null);
     const engineRoot = opts.root || (typeof document !== 'undefined' ? document : null);
     const cfgStore = opts.configStorage || (typeof window !== 'undefined' ? window.localStorage : null);
+    const tabStore =
+      opts.tabSessionStorage !== undefined
+        ? opts.tabSessionStorage
+        : !opts.configStorage && typeof window !== 'undefined'
+        ? window.sessionStorage
+        : null;
     const lockStore = opts.lockStorage || (typeof window !== 'undefined' ? window.sessionStorage : null);
 
-    let config = loadSavedConfig(cfgStore);
-    const priceCaps = Object.assign({}, DEFAULT_PRICE_CAPS, config.priceCapByBilling || {});
-    priceCaps[config.billingType] = resolveUnitPriceCap(config);
-
-    let activeBilling = config.billingType && BILLING_MODES[config.billingType] ? config.billingType : 'daily';
-    let selectedRegions = new Set(config.targetRegions || FOUR_4090_REGIONS);
-    let selectedGpuCount = Number(config.requiredGpuCount) || 2;
-
-    const allRegions = discoverRegionsFromPage(engineRoot, config.targetRegions);
-    const allGpuModels = discoverGpuModelsFromPage(engineRoot);
-    const isPresetGpu = allGpuModels.some((m) => m.toUpperCase() === String(config.gpuModel || '').toUpperCase());
-    const initialSelectVal = isPresetGpu
-      ? allGpuModels.find((m) => m.toUpperCase() === String(config.gpuModel || '').toUpperCase())
-      : '__custom__';
-    const initialCustomVal = isPresetGpu ? '' : String(config.gpuModel || '');
-
+    const useLegacyBreakerOnly = Boolean(opts.breaker && !opts.quotaCoordinator && !opts.quotaStorage);
+    const quotaCoordinator = useLegacyBreakerOnly
+      ? null
+      : opts.quotaCoordinator ||
+        createMultiTabQuotaCoordinator({
+          storage: opts.quotaStorage || opts.lockStorage || undefined,
+          channel: opts.channel,
+          tabId: opts.tabId
+        });
     const breaker = opts.breaker || createCircuitBreaker(lockStore);
     const notifier = opts.notifier || createAlarmNotifier({ silentAudio: Boolean(opts.silentAudio) });
+
+    let config = loadSavedConfig(cfgStore, tabStore);
+    let activeBilling = config.billingType && BILLING_MODES[config.billingType] ? config.billingType : 'daily';
+    let selectedRegions = new Set(config.targetRegions || FOUR_4090_REGIONS);
+    let rulesState = normalizeGpuTargets(config);
+
+    const allRegions = discoverRegionsFromPage(engineRoot, config.targetRegions);
+    let allGpuModels = discoverGpuModelsFromPage(engineRoot);
 
     const existing = hostContainer.querySelector('#autodl-sniper-hud');
     if (existing) existing.remove();
@@ -1835,14 +2547,11 @@
     const hud = document.createElement('div');
     hud.id = 'autodl-sniper-hud';
     hud.style.cssText =
-      'position:fixed;top:14px;right:14px;width:352px;max-height:calc(100vh - 28px);z-index:2147483640;background:#111827;color:#f9fafb;border-radius:12px;box-shadow:0 14px 32px rgba(0,0,0,0.45);font-family:system-ui,-apple-system,"Microsoft YaHei",sans-serif;font-size:12px;border:1px solid #374151;display:flex;flex-direction:column;overflow:hidden;';
+      'position:fixed;top:14px;right:14px;width:366px;max-height:calc(100vh - 28px);z-index:2147483640;background:#111827;color:#f9fafb;border-radius:12px;box-shadow:0 14px 32px rgba(0,0,0,0.45);font-family:system-ui,-apple-system,"Microsoft YaHei",sans-serif;font-size:12px;border:1px solid #374151;display:flex;flex-direction:column;overflow:hidden;';
 
     const billingOrder = ['payg', 'daily', 'weekly', 'monthly', 'yearly'];
-    const gpuCountOptions = [1, 2, 3, 4, 8];
-    if (gpuCountOptions.indexOf(selectedGpuCount) === -1) {
-      gpuCountOptions.push(selectedGpuCount);
-      gpuCountOptions.sort((a, b) => a - b);
-    }
+    const quickGpuCountButtons = [1, 2, 3, 4, 8];
+    const allGpuCountSelectOptions = [1, 2, 3, 4, 5, 6, 7, 8, 10, 12];
 
     hud.innerHTML =
       '<style>' +
@@ -1852,6 +2561,7 @@
       '#autodl-sniper-hud .as-chip.is-selected{background:#1d4ed8;border-color:#60a5fa;color:#fff;font-weight:600}' +
       '#autodl-sniper-hud .as-mini-link{background:none;border:none;color:#60a5fa;cursor:pointer;font-size:11px;padding:0 3px}' +
       '#autodl-sniper-hud .as-mini-link:hover{text-decoration:underline}' +
+      '#autodl-sniper-hud .as-rule-card{background:#182132;border:1px solid #334155;border-radius:8px;padding:7px 8px;margin-bottom:6px}' +
       '</style>' +
       '<div style="background:#1f2937;padding:9px 14px;display:flex;align-items:center;justify-content:space-between;border-bottom:1px solid #374151;flex-shrink:0">' +
         '<div style="font-weight:700;font-size:13px;display:flex;align-items:center;gap:6px"><span>🎯 AutoDL 智能抢卡器</span><span data-role="badge" style="font-size:11px;padding:2px 7px;border-radius:99px;background:#374151;color:#d1d5db;font-weight:600">待命</span></div>' +
@@ -1882,46 +2592,18 @@
               .join('') +
           '</div>' +
         '</div>' +
-        // 2. 显卡型号 + 同机卡数
+        // 2. 多显卡独立规则列表（每种卡独立设同机张数、需抢台数、单卡上限与配额进度）
         '<div style="margin-bottom:9px">' +
           '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px">' +
-            '<label style="color:#9ca3af">2. 目标显卡 & 同机张数</label>' +
-            '<label data-role="allow-4090d-wrap" style="display:' +
-            (/^RTX\s*4090$/i.test(initialSelectVal) ? 'flex' : 'none') +
-            ';align-items:center;gap:4px;cursor:pointer;color:#cbd5e1;font-size:11px"><input data-field="allow4090D" type="checkbox" ' +
-            (config.allow4090D ? 'checked' : '') +
-            ' />兼容 4090D</label>' +
+            '<label style="color:#9ca3af">2. 目标显卡列表（按型号独立记账停抢）</label>' +
+            '<button type="button" class="as-mini-link" data-action="add-gpu-rule" style="font-weight:700">+ 添加显卡目标</button>' +
           '</div>' +
-          '<select data-field="gpuModelSelect" style="width:100%;box-sizing:border-box;padding:5px 8px;border-radius:6px;border:1px solid #4b5563;background:#1f2937;color:#fff;font-size:12px;margin-bottom:5px">' +
-            allGpuModels
-              .map((m) => '<option value="' + escapeHtml(m) + '" ' + (m === initialSelectVal ? 'selected' : '') + '>' + escapeHtml(m) + '</option>')
-              .join('') +
-            '<option value="__custom__" ' + (initialSelectVal === '__custom__' ? 'selected' : '') + '>自定义型号...</option>' +
-          '</select>' +
-          '<input data-field="customGpuModel" type="text" placeholder="输入自定义显卡型号，如 H20-NVLink" value="' +
-          escapeHtml(initialCustomVal) +
-          '" style="display:' +
-          (initialSelectVal === '__custom__' ? 'block' : 'none') +
-          ';width:100%;box-sizing:border-box;padding:5px 8px;border-radius:6px;border:1px solid #60a5fa;background:#1f2937;color:#fff;font-size:12px;margin-bottom:5px" />' +
-          '<div style="display:flex;gap:4px">' +
-            gpuCountOptions
-              .map(
-                (n) =>
-                  '<button type="button" class="as-seg-btn ' +
-                  (selectedGpuCount === n ? 'is-selected' : '') +
-                  '" data-gpu-count="' +
-                  n +
-                  '">' +
-                  n +
-                  '卡</button>'
-              )
-              .join('') +
-          '</div>' +
+          '<div data-role="rules-container"></div>' +
         '</div>' +
-        // 3. 大区胶囊点选
+        // 3. 大区胶囊点选（按当前窗口独立记忆）
         '<div style="margin-bottom:9px">' +
           '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px">' +
-            '<label style="color:#9ca3af">3. 监控大区（点选多区轮询）</label>' +
+            '<label style="color:#9ca3af">3. 本窗口监控大区（多开窗口互不覆盖）</label>' +
             '<div>' +
               '<button type="button" class="as-mini-link" data-action="regions-4090">仅4090四区</button>' +
               '<button type="button" class="as-mini-link" data-action="regions-all">全选</button>' +
@@ -1944,19 +2626,11 @@
           '</div>' +
           '<input data-field="targetRegions" type="hidden" value="' + escapeHtml(Array.from(selectedRegions).join(', ')) + '" />' +
         '</div>' +
-        // 4. 单卡价格上限 & 时间间隔
-        '<div style="display:flex;gap:8px;margin-bottom:6px">' +
+        // 4. 时间间隔与合计预算摘要
+        '<div style="display:flex;gap:8px;align-items:flex-end;margin-bottom:7px">' +
           '<div style="flex:1">' +
-            '<label data-role="price-unit-label" style="display:block;color:#9ca3af;margin-bottom:3px">4. 单卡上限 (' +
-            escapeHtml(BILLING_MODES[activeBilling].unitText) +
-            ')</label>' +
-            '<input data-field="maxDailyUnitPrice" type="number" min="0.1" max="999999" step="0.1" value="' +
-            escapeHtml(priceCaps[activeBilling]) +
-            '" style="width:100%;box-sizing:border-box;padding:5px 8px;border-radius:6px;border:1px solid #4b5563;background:#1f2937;color:#fff;font-size:12px" />' +
-          '</div>' +
-          '<div style="flex:1.15">' +
             '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:3px">' +
-              '<label style="color:#9ca3af">5. 间隔(秒)</label>' +
+              '<label style="color:#9ca3af">4. 轮询间隔(秒)</label>' +
               '<div>' +
                 '<button type="button" class="as-mini-link" data-interval-preset="1-2">1~2s</button>' +
                 '<button type="button" class="as-mini-link" data-interval-preset="2-4">2~4s</button>' +
@@ -1973,15 +2647,15 @@
               '" style="width:50%;box-sizing:border-box;padding:5px 4px;border-radius:6px;border:1px solid #4b5563;background:#1f2937;color:#fff;font-size:12px" />' +
             '</div>' +
           '</div>' +
-        '</div>' +
-        '<div style="margin-bottom:8px;color:#fbbf24;font-size:11px;text-align:right">' +
-          '<span data-role="count-summary">' +
-          escapeHtml(selectedGpuCount) +
-          '</span>卡合计扣费上限：￥<strong data-role="total-cap">' +
-          escapeHtml(Number((priceCaps[activeBilling] * selectedGpuCount).toFixed(2))) +
-          '</strong> / <span data-role="short-unit-summary">' +
-          escapeHtml(BILLING_MODES[activeBilling].shortUnit) +
-          '</span>' +
+          '<div style="flex:1;text-align:right;color:#fbbf24;font-size:11px;padding-bottom:4px">' +
+            '<span data-role="count-summary">' +
+            escapeHtml(rulesState[0].requiredGpuCount) +
+            '</span>卡单台上限：￥<strong data-role="total-cap">' +
+            escapeHtml(Number((rulesState[0].maxUnitPrice * rulesState[0].requiredGpuCount).toFixed(2))) +
+            '</strong>/<span data-role="short-unit-summary">' +
+            escapeHtml(BILLING_MODES[activeBilling].shortUnit) +
+            '</span>' +
+          '</div>' +
         '</div>' +
         '<div style="margin-bottom:9px">' +
           '<input data-field="webhookUrl" type="text" placeholder="可选 Webhook(飞书/钉钉/企微/Bark/Server酱)" value="' +
@@ -1994,9 +2668,9 @@
         '</div>' +
         '<div style="display:flex;gap:6px;margin-bottom:9px">' +
           '<button type="button" data-action="test-alarm" style="flex:1;background:#374151;color:#e5e7eb;border:none;padding:5px 0;border-radius:6px;cursor:pointer;font-size:11px">🔔 试听/停铃</button>' +
-          '<button type="button" data-action="reset-lock" style="flex:1;background:#374151;color:#fca5a5;border:none;padding:5px 0;border-radius:6px;cursor:pointer;font-size:11px">🔓 重置防重锁</button>' +
+          '<button type="button" data-action="reset-lock" style="flex:1;background:#374151;color:#fca5a5;border:none;padding:5px 0;border-radius:6px;cursor:pointer;font-size:11px">🔓 重置全部配额锁</button>' +
         '</div>' +
-        '<div data-role="log-box" style="background:#030712;border:1px solid #1f2937;border-radius:6px;padding:7px 8px;height:105px;overflow-y:auto;font-family:Consolas,monospace;font-size:11px;line-height:1.45;color:#9ca3af"></div>' +
+        '<div data-role="log-box" style="background:#030712;border:1px solid #1f2937;border-radius:6px;padding:7px 8px;height:98px;overflow-y:auto;font-family:Consolas,monospace;font-size:11px;line-height:1.45;color:#9ca3af"></div>' +
       '</div>';
 
     hostContainer.appendChild(hud);
@@ -2007,18 +2681,325 @@
     const totalCapEl = hud.querySelector('[data-role="total-cap"]');
     const countSummaryEl = hud.querySelector('[data-role="count-summary"]');
     const shortUnitSummaryEl = hud.querySelector('[data-role="short-unit-summary"]');
-    const priceUnitLabelEl = hud.querySelector('[data-role="price-unit-label"]');
-    const priceInputEl = hud.querySelector('[data-field="maxDailyUnitPrice"]');
-    const gpuSelectEl = hud.querySelector('[data-field="gpuModelSelect"]');
-    const customGpuInputEl = hud.querySelector('[data-field="customGpuModel"]');
-    const allow4090DWrapEl = hud.querySelector('[data-role="allow-4090d-wrap"]');
+    const rulesContainerEl = hud.querySelector('[data-role="rules-container"]');
     const hiddenRegionsInput = hud.querySelector('[data-field="targetRegions"]');
     const logBoxEl = hud.querySelector('[data-role="log-box"]');
     const toggleRunBtn = hud.querySelector('[data-action="toggle-run"]');
     const bodyEl = hud.querySelector('[data-role="body"]');
     const foldBtn = hud.querySelector('[data-action="toggle-fold"]');
-
     const regionChipsBoxEl = hud.querySelector('[data-role="region-chips"]');
+
+    function pullDomIntoRulesState() {
+      const cards = Array.from(rulesContainerEl.querySelectorAll('[data-rule-row]'));
+      cards.forEach((card, idx) => {
+        const rule = rulesState[idx];
+        if (!rule) return;
+        const sel = card.querySelector('[data-rule-field="gpuModelSelect"]');
+        const cust = card.querySelector('[data-rule-field="customGpuModel"]');
+        const cntSel = card.querySelector('[data-rule-field="requiredGpuCount"]');
+        const ordInp = card.querySelector('[data-rule-field="targetOrderCount"]');
+        const prInp = card.querySelector('[data-rule-field="maxUnitPrice"]');
+        const d4090 = card.querySelector('[data-rule-field="allow4090D"]');
+
+        if (sel) {
+          rule._isCustom = sel.value === '__custom__';
+          rule.gpuModel = sel.value === '__custom__' ? (cust ? cust.value : '') : sel.value;
+        }
+        if (cntSel) {
+          rule.requiredGpuCount = Math.max(1, parseInt(cntSel.value, 10) || 1);
+        }
+        if (ordInp) {
+          rule.targetOrderCount = Math.max(1, parseInt(ordInp.value, 10) || 1);
+        }
+        if (prInp) {
+          const pv = parseFloat(prInp.value);
+          if (Number.isFinite(pv) && pv > 0) {
+            rule.maxUnitPrice = pv;
+            rule.priceCapByBilling = rule.priceCapByBilling || Object.assign({}, DEFAULT_PRICE_CAPS);
+            rule.priceCapByBilling[activeBilling] = pv;
+          } else {
+            rule._rawInvalidPrice = prInp.value;
+          }
+        }
+        if (d4090) {
+          rule.allow4090D = !rule._isCustom && /^RTX\s*4090$/i.test(rule.gpuModel) && Boolean(d4090.checked);
+        }
+      });
+    }
+
+    function refreshBudgetSummary() {
+      pullDomIntoRulesState();
+      const first = rulesState[0] || { requiredGpuCount: 2, maxUnitPrice: BILLING_MODES[activeBilling].defaultCap };
+      const mode = BILLING_MODES[activeBilling];
+      countSummaryEl.textContent = String(first.requiredGpuCount);
+      totalCapEl.textContent = String(Number((first.maxUnitPrice * first.requiredGpuCount).toFixed(2)));
+      shortUnitSummaryEl.textContent = mode.shortUnit;
+      hud.querySelectorAll('[data-role="price-unit-label"]').forEach((lb) => {
+        lb.textContent = '单卡上限(' + mode.unitText + ')';
+      });
+    }
+
+    function refreshQuotaBadgesOnly() {
+      const cards = Array.from(rulesContainerEl.querySelectorAll('[data-rule-row]'));
+      cards.forEach((card, idx) => {
+        const rule = rulesState[idx];
+        if (!rule) return;
+        const qBadge = card.querySelector('[data-role="rule-quota-badge"]');
+        if (!qBadge) return;
+        const modelName = (rule.gpuModel || '').trim() || '未填';
+        const claimed = quotaCoordinator ? quotaCoordinator.getClaimedCount(modelName) : breaker.isLocked() ? 1 : 0;
+        const targetOrd = Math.max(1, Number(rule.targetOrderCount) || 1);
+        const done = claimed >= targetOrd;
+        qBadge.textContent = (done ? '✅ ' : '⏳ ') + claimed + '/' + targetOrd + '台';
+        qBadge.style.background = done ? '#065f46' : '#1e293b';
+        qBadge.style.color = done ? '#6ee7b7' : '#93c5fd';
+      });
+    }
+
+    function renderRulesCards() {
+      const mode = BILLING_MODES[activeBilling];
+      rulesContainerEl.innerHTML = rulesState
+        .map((rule, idx) => {
+          const matchedPreset = allGpuModels.find((m) => m.toUpperCase() === String(rule.gpuModel || '').trim().toUpperCase());
+          const isCustom = Boolean(rule._isCustom) || (!matchedPreset && String(rule.gpuModel || '').trim() !== '');
+          const selectVal = isCustom ? '__custom__' : matchedPreset || allGpuModels[0] || 'RTX 4090';
+          const customVal = isCustom ? String(rule.gpuModel || '') : '';
+          const quickOpts = quickGpuCountButtons.slice();
+          if (quickOpts.indexOf(rule.requiredGpuCount) === -1) {
+            quickOpts.push(rule.requiredGpuCount);
+            quickOpts.sort((a, b) => a - b);
+          }
+          const selectCountOpts = allGpuCountSelectOptions.slice();
+          if (selectCountOpts.indexOf(rule.requiredGpuCount) === -1) {
+            selectCountOpts.push(rule.requiredGpuCount);
+            selectCountOpts.sort((a, b) => a - b);
+          }
+          const claimed = quotaCoordinator ? quotaCoordinator.getClaimedCount(rule.gpuModel) : breaker.isLocked() ? 1 : 0;
+          const targetOrd = Math.max(1, Number(rule.targetOrderCount) || 1);
+          const done = claimed >= targetOrd;
+
+          return (
+            '<div class="as-rule-card" data-rule-row="' +
+            idx +
+            '">' +
+            '<div style="display:flex;align-items:center;gap:5px;margin-bottom:5px">' +
+              '<select data-rule-field="gpuModelSelect" ' +
+              (idx === 0 ? 'data-field="gpuModelSelect" ' : '') +
+              'style="flex:1;min-width:0;padding:4px 6px;border-radius:5px;border:1px solid #4b5563;background:#1f2937;color:#fff;font-size:12px">' +
+                allGpuModels
+                  .map((m) => '<option value="' + escapeHtml(m) + '" ' + (m === selectVal ? 'selected' : '') + '>' + escapeHtml(m) + '</option>')
+                  .join('') +
+                '<option value="__custom__" ' +
+                (selectVal === '__custom__' ? 'selected' : '') +
+                '>自定义型号...</option>' +
+              '</select>' +
+              '<span data-role="rule-quota-badge" style="padding:2px 6px;border-radius:99px;font-size:11px;font-weight:600;white-space:nowrap;background:' +
+              (done ? '#065f46' : '#1e293b') +
+              ';color:' +
+              (done ? '#6ee7b7' : '#93c5fd') +
+              '">' +
+              (done ? '✅ ' : '⏳ ') +
+              claimed +
+              '/' +
+              targetOrd +
+              '台</span>' +
+              '<button type="button" data-action="reset-rule-quota" data-rule-idx="' +
+              idx +
+              '" title="重置该显卡已抢台数" style="background:#374151;border:none;color:#cbd5e1;border-radius:4px;padding:2px 6px;cursor:pointer;font-size:11px">↺</button>' +
+              (rulesState.length > 1
+                ? '<button type="button" data-action="remove-rule" data-rule-idx="' +
+                  idx +
+                  '" title="删除此显卡目标" style="background:#450a0a;border:none;color:#fca5a5;border-radius:4px;padding:2px 6px;cursor:pointer;font-size:11px">✕</button>'
+                : '') +
+            '</div>' +
+            '<input data-rule-field="customGpuModel" ' +
+            (idx === 0 ? 'data-field="customGpuModel" ' : '') +
+            'type="text" placeholder="输入自定义显卡型号，如 MTT S4000" value="' +
+            escapeHtml(customVal) +
+            '" style="display:' +
+            (selectVal === '__custom__' ? 'block' : 'none') +
+            ';width:100%;box-sizing:border-box;padding:4px 7px;border-radius:5px;border:1px solid #60a5fa;background:#1f2937;color:#fff;font-size:12px;margin-bottom:5px" />' +
+            (idx === 0
+              ? '<div style="display:flex;gap:4px;margin-bottom:5px">' +
+                quickOpts
+                  .map(
+                    (n) =>
+                      '<button type="button" class="as-seg-btn ' +
+                      (rule.requiredGpuCount === n ? 'is-selected' : '') +
+                      '" data-gpu-count="' +
+                      n +
+                      '">' +
+                      n +
+                      '卡</button>'
+                  )
+                  .join('') +
+                '</div>'
+              : '') +
+            '<div style="display:flex;gap:6px;align-items:flex-end">' +
+              '<div style="flex:0.9">' +
+                '<label style="display:block;color:#9ca3af;font-size:10px;margin-bottom:2px">同机张数</label>' +
+                '<select data-rule-field="requiredGpuCount" style="width:100%;padding:4px 4px;border-radius:5px;border:1px solid #4b5563;background:#1f2937;color:#fff;font-size:11px">' +
+                  selectCountOpts
+                    .map((n) => '<option value="' + n + '" ' + (rule.requiredGpuCount === n ? 'selected' : '') + '>' + n + '张/台</option>')
+                    .join('') +
+                '</select>' +
+              '</div>' +
+              '<div style="flex:0.8">' +
+                '<label style="display:block;color:#9ca3af;font-size:10px;margin-bottom:2px">需抢台数</label>' +
+                '<input data-rule-field="targetOrderCount" type="number" min="1" max="20" step="1" value="' +
+                escapeHtml(targetOrd) +
+                '" style="width:100%;box-sizing:border-box;padding:4px 5px;border-radius:5px;border:1px solid #4b5563;background:#1f2937;color:#fff;font-size:11px" />' +
+              '</div>' +
+              '<div style="flex:1.2">' +
+                '<label data-role="price-unit-label" style="display:block;color:#9ca3af;font-size:10px;margin-bottom:2px">单卡上限(' +
+                escapeHtml(mode.unitText) +
+                ')</label>' +
+                '<input data-rule-field="maxUnitPrice" ' +
+                (idx === 0 ? 'data-field="maxDailyUnitPrice" ' : '') +
+                'type="number" min="0.1" max="999999" step="0.1" value="' +
+                escapeHtml(rule.maxUnitPrice) +
+                '" style="width:100%;box-sizing:border-box;padding:4px 6px;border-radius:5px;border:1px solid #4b5563;background:#1f2937;color:#fff;font-size:11px" />' +
+              '</div>' +
+            '</div>' +
+            '<label data-role="allow-4090d-wrap" style="display:' +
+            (!isCustom && /^RTX\s*4090$/i.test(selectVal) ? 'flex' : 'none') +
+            ';align-items:center;gap:4px;cursor:pointer;color:#cbd5e1;font-size:10px;margin-top:4px"><input type="checkbox" data-rule-field="allow4090D" ' +
+            (idx === 0 ? 'data-field="allow4090D" ' : '') +
+            (rule.allow4090D ? 'checked' : '') +
+            ' />兼容 RTX 4090D</label>' +
+            '</div>'
+          );
+        })
+        .join('');
+
+      bindRuleCardEvents();
+    }
+
+    function bindRuleCardEvents() {
+      Array.from(rulesContainerEl.querySelectorAll('[data-rule-row]')).forEach((card, idx) => {
+        const sel = card.querySelector('[data-rule-field="gpuModelSelect"]');
+        const cust = card.querySelector('[data-rule-field="customGpuModel"]');
+        const cntSel = card.querySelector('[data-rule-field="requiredGpuCount"]');
+        const ordInp = card.querySelector('[data-rule-field="targetOrderCount"]');
+        const prInp = card.querySelector('[data-rule-field="maxUnitPrice"]');
+        const d4090Wrap = card.querySelector('[data-role="allow-4090d-wrap"]');
+        const d4090 = card.querySelector('[data-rule-field="allow4090D"]');
+
+        if (sel) {
+          sel.addEventListener('change', () => {
+            const v = sel.value;
+            if (cust) cust.style.display = v === '__custom__' ? 'block' : 'none';
+            if (d4090Wrap) d4090Wrap.style.display = /^RTX\s*4090$/i.test(v) ? 'flex' : 'none';
+            pullDomIntoRulesState();
+            refreshQuotaBadgesOnly();
+            if (v !== '__custom__') syncLiveIfRunning();
+          });
+        }
+        if (cust) {
+          cust.addEventListener('input', () => {
+            pullDomIntoRulesState();
+            refreshQuotaBadgesOnly();
+          });
+          cust.addEventListener('change', syncLiveIfRunning);
+        }
+        if (cntSel) {
+          cntSel.addEventListener('change', () => {
+            if (idx === 0) {
+              const nVal = parseInt(cntSel.value, 10) || 1;
+              card.querySelectorAll('[data-gpu-count]').forEach((b) => {
+                b.classList.toggle('is-selected', parseInt(b.getAttribute('data-gpu-count'), 10) === nVal);
+              });
+            }
+            refreshBudgetSummary();
+            syncLiveIfRunning();
+          });
+        }
+        if (idx === 0) {
+          card.querySelectorAll('[data-gpu-count]').forEach((btn) => {
+            btn.addEventListener('click', () => {
+              const nVal = parseInt(btn.getAttribute('data-gpu-count'), 10) || 1;
+              if (cntSel) cntSel.value = String(nVal);
+              card.querySelectorAll('[data-gpu-count]').forEach((b) => {
+                b.classList.toggle('is-selected', parseInt(b.getAttribute('data-gpu-count'), 10) === nVal);
+              });
+              refreshBudgetSummary();
+              syncLiveIfRunning();
+            });
+          });
+        }
+        if (ordInp) {
+          ordInp.addEventListener('change', () => {
+            pullDomIntoRulesState();
+            refreshQuotaBadgesOnly();
+            syncLiveIfRunning();
+          });
+        }
+        if (prInp) {
+          prInp.addEventListener('input', refreshBudgetSummary);
+          prInp.addEventListener('change', () => {
+            refreshBudgetSummary();
+            syncLiveIfRunning();
+          });
+        }
+        if (d4090) {
+          d4090.addEventListener('change', () => {
+            pullDomIntoRulesState();
+            syncLiveIfRunning();
+          });
+        }
+      });
+
+      rulesContainerEl.querySelectorAll('[data-action="reset-rule-quota"]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          pullDomIntoRulesState();
+          const idx = parseInt(btn.getAttribute('data-rule-idx'), 10);
+          const rule = rulesState[idx];
+          if (!rule) return;
+          if (quotaCoordinator) {
+            quotaCoordinator.resetModelQuota(rule.gpuModel);
+          } else {
+            breaker.reset();
+          }
+          refreshQuotaBadgesOnly();
+          appendLog('↺ 已重置【' + rule.gpuModel + '】已抢台数配额', 'info');
+        });
+      });
+
+      rulesContainerEl.querySelectorAll('[data-action="remove-rule"]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          pullDomIntoRulesState();
+          const idx = parseInt(btn.getAttribute('data-rule-idx'), 10);
+          if (rulesState.length <= 1) return;
+          rulesState.splice(idx, 1);
+          renderRulesCards();
+          refreshBudgetSummary();
+          syncLiveIfRunning();
+        });
+      });
+    }
+
+    renderRulesCards();
+
+    hud.querySelector('[data-action="add-gpu-rule"]').addEventListener('click', () => {
+      pullDomIntoRulesState();
+      const usedKeys = new Set(rulesState.map((r) => normalizeGpuQuotaKey(r.gpuModel)));
+      const nextModel =
+        allGpuModels.find((m) => !usedKeys.has(normalizeGpuQuotaKey(m))) ||
+        'A800';
+      const defaultCap = BILLING_MODES[activeBilling].defaultCap;
+      rulesState.push({
+        id: 'rule-' + Date.now() + '-' + rulesState.length,
+        enabled: true,
+        gpuModel: nextModel,
+        requiredGpuCount: 1,
+        targetOrderCount: 1,
+        maxUnitPrice: defaultCap,
+        priceCapByBilling: Object.assign({}, DEFAULT_PRICE_CAPS),
+        allow4090D: false
+      });
+      renderRulesCards();
+      refreshBudgetSummary();
+    });
 
     function bindSingleRegionChip(chip) {
       chip.addEventListener('click', () => {
@@ -2034,7 +3015,6 @@
     }
 
     function refreshDiscoveredOptions() {
-      // 动态增量补充 Vue SPA 异步渲染出的新大区胶囊
       const latestRegions = discoverRegionsFromPage(engineRoot, Array.from(selectedRegions));
       const existingChipSet = new Set(
         Array.from(hud.querySelectorAll('[data-region-chip]')).map((c) => c.getAttribute('data-region-chip'))
@@ -2051,34 +3031,34 @@
         }
       });
 
-      // 动态增量补充 Vue SPA 异步渲染出的新显卡型号下拉项
       const latestGpus = discoverGpuModelsFromPage(engineRoot);
-      const existingGpuUpper = new Set(
-        Array.from(gpuSelectEl.options)
-          .filter((o) => o.value !== '__custom__')
-          .map((o) => o.value.toUpperCase())
-      );
-      const customOpt = gpuSelectEl.querySelector('option[value="__custom__"]');
+      const knownUpper = new Set(allGpuModels.map((g) => g.toUpperCase()));
+      let addedGpu = false;
       latestGpus.forEach((g) => {
-        if (!existingGpuUpper.has(g.toUpperCase())) {
-          existingGpuUpper.add(g.toUpperCase());
-          const opt = document.createElement('option');
-          opt.value = g;
-          opt.textContent = g;
-          gpuSelectEl.insertBefore(opt, customOpt);
+        if (!knownUpper.has(g.toUpperCase())) {
+          knownUpper.add(g.toUpperCase());
+          allGpuModels.push(g);
+          addedGpu = true;
         }
       });
-    }
-
-    function refreshBudgetSummary() {
-      const val = parseFloat(priceInputEl.value);
-      const unitCap = Number.isFinite(val) && val > 0 ? val : BILLING_MODES[activeBilling].defaultCap;
-      priceCaps[activeBilling] = unitCap;
-      const mode = BILLING_MODES[activeBilling];
-      priceUnitLabelEl.textContent = '4. 单卡上限 (' + mode.unitText + ')';
-      countSummaryEl.textContent = String(selectedGpuCount);
-      totalCapEl.textContent = String(Number((unitCap * selectedGpuCount).toFixed(2)));
-      shortUnitSummaryEl.textContent = mode.shortUnit;
+      if (addedGpu) {
+        rulesContainerEl.querySelectorAll('[data-rule-field="gpuModelSelect"]').forEach((sel) => {
+          const existingOptUpper = new Set(
+            Array.from(sel.options)
+              .filter((o) => o.value !== '__custom__')
+              .map((o) => o.value.toUpperCase())
+          );
+          const customOpt = sel.querySelector('option[value="__custom__"]');
+          allGpuModels.forEach((g) => {
+            if (!existingOptUpper.has(g.toUpperCase())) {
+              const opt = document.createElement('option');
+              opt.value = g;
+              opt.textContent = g;
+              sel.insertBefore(opt, customOpt);
+            }
+          });
+        });
+      }
     }
 
     function syncRegionChipsUi() {
@@ -2093,6 +3073,12 @@
         }
       });
       hiddenRegionsInput.value = orderedSelected.join(', ');
+      if (tabStore && orderedSelected.length > 0) {
+        try {
+          tabStore.setItem(STORAGE_TAB_REGIONS_KEY, JSON.stringify(orderedSelected));
+        } catch (_) {}
+      }
+      config = Object.assign({}, config, { targetRegions: orderedSelected });
     }
 
     function syncLiveIfRunning() {
@@ -2104,52 +3090,41 @@
         return;
       }
       config = validated.config;
-      saveConfigToStorage(config, cfgStore);
+      saveConfigToStorage(config, cfgStore, tabStore);
+      if (quotaCoordinator) quotaCoordinator.broadcastConfigUpdated();
       engine.updateConfig(config);
-      appendLog('⚡ 已实时热更新运行配置：' + config.requiredGpuCount + 'x ' + config.gpuModel + ' [' + BILLING_MODES[config.billingType].fullLabel + ']', 'info');
+      appendLog(
+        '⚡ 已实时热更新运行配置：' +
+          config.gpuTargets.map((r) => r.requiredGpuCount + 'x ' + r.gpuModel).join(' + ') +
+          ' [' +
+          BILLING_MODES[config.billingType].fullLabel +
+          ']',
+        'info'
+      );
     }
 
-    // 绑定计费分段按钮
     hud.querySelectorAll('[data-billing-opt]').forEach((btn) => {
       btn.addEventListener('click', () => {
-        const curVal = parseFloat(priceInputEl.value);
-        if (Number.isFinite(curVal) && curVal > 0) {
-          priceCaps[activeBilling] = curVal;
-        }
+        pullDomIntoRulesState();
         activeBilling = btn.getAttribute('data-billing-opt');
         hud.querySelectorAll('[data-billing-opt]').forEach((b) => {
           b.classList.toggle('is-selected', b.getAttribute('data-billing-opt') === activeBilling);
         });
-        priceInputEl.value = String(priceCaps[activeBilling]);
-        refreshBudgetSummary();
-        syncLiveIfRunning();
-      });
-    });
-
-    // 绑定显卡型号下拉与自定义输入
-    gpuSelectEl.addEventListener('change', () => {
-      const v = gpuSelectEl.value;
-      customGpuInputEl.style.display = v === '__custom__' ? 'block' : 'none';
-      allow4090DWrapEl.style.display = /^RTX\s*4090$/i.test(v) ? 'flex' : 'none';
-      if (v !== '__custom__') {
-        syncLiveIfRunning();
-      }
-    });
-    customGpuInputEl.addEventListener('change', syncLiveIfRunning);
-
-    // 绑定同机卡数点选按钮
-    hud.querySelectorAll('[data-gpu-count]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        selectedGpuCount = parseInt(btn.getAttribute('data-gpu-count'), 10) || 1;
-        hud.querySelectorAll('[data-gpu-count]').forEach((b) => {
-          b.classList.toggle('is-selected', parseInt(b.getAttribute('data-gpu-count'), 10) === selectedGpuCount);
+        rulesState.forEach((rule, idx) => {
+          rule.priceCapByBilling = rule.priceCapByBilling || Object.assign({}, DEFAULT_PRICE_CAPS);
+          rule.maxUnitPrice =
+            rule.priceCapByBilling[activeBilling] !== undefined
+              ? rule.priceCapByBilling[activeBilling]
+              : BILLING_MODES[activeBilling].defaultCap;
+          const card = rulesContainerEl.querySelector('[data-rule-row="' + idx + '"]');
+          const prInp = card && card.querySelector('[data-rule-field="maxUnitPrice"]');
+          if (prInp) prInp.value = String(rule.maxUnitPrice);
         });
         refreshBudgetSummary();
         syncLiveIfRunning();
       });
     });
 
-    // 绑定大区胶囊点选与快捷按钮
     hud.querySelectorAll('[data-region-chip]').forEach(bindSingleRegionChip);
     hud.querySelector('[data-action="regions-4090"]').addEventListener('click', () => {
       selectedRegions = new Set(FOUR_4090_REGIONS);
@@ -2165,13 +3140,6 @@
     hud.querySelector('[data-action="regions-clear"]').addEventListener('click', () => {
       selectedRegions.clear();
       syncRegionChipsUi();
-      syncLiveIfRunning();
-    });
-
-    // 绑定单卡价格实时重算与快捷时间间隔
-    priceInputEl.addEventListener('input', refreshBudgetSummary);
-    priceInputEl.addEventListener('change', () => {
-      refreshBudgetSummary();
       syncLiveIfRunning();
     });
 
@@ -2210,8 +3178,10 @@
       root: engineRoot,
       config,
       breaker,
+      quotaCoordinator,
       onLog: appendLog,
       onSuccess: (rec) => {
+        refreshQuotaBadgesOnly();
         const modelName = rec.gpuModel || config.gpuModel || 'RTX 4090';
         const bLabel = rec.billingLabel || BILLING_MODES[activeBilling].fullLabel;
         const sUnit = rec.shortUnit || BILLING_MODES[activeBilling].shortUnit;
@@ -2237,17 +3207,28 @@
           '）已直接开机占卡！';
         notifier.startAlarm(summary, config.webhookUrl, customTitle);
       },
+      onOrderRollback: () => {
+        notifier.stopAlarm();
+        refreshQuotaBadgesOnly();
+      },
       onStateChange: (st) => {
         refreshDiscoveredOptions();
+        refreshQuotaBadgesOnly();
         pollCountEl.textContent = String(st.pollCount || 0);
         if (st.currentRegion) {
           curRegionEl.textContent = st.currentRegion;
         }
-        if (st.locked || st.lastAction === 'ORDERED') {
-          badgeEl.textContent = '🎉 已锁单';
+        if (st.lastAction === 'STOPPED_BY_PEER') {
+          badgeEl.textContent = '🛑 他窗已抢够';
           badgeEl.style.background = '#059669';
           badgeEl.style.color = '#fff';
-          toggleRunBtn.textContent = '🔒 已抢成停机';
+          toggleRunBtn.textContent = '✅ 目标已满额';
+          toggleRunBtn.style.background = '#4b5563';
+        } else if (st.locked) {
+          badgeEl.textContent = '🎉 已满额';
+          badgeEl.style.background = '#059669';
+          badgeEl.style.color = '#fff';
+          toggleRunBtn.textContent = '🔒 已抢满停机';
           toggleRunBtn.style.background = '#4b5563';
         } else if (st.running) {
           badgeEl.textContent = st.lastAction === 'BACKOFF_RATE_LIMIT' ? '⏳ 退避中' : '⚡ 轮询中';
@@ -2265,6 +3246,42 @@
       }
     });
 
+    let unsubHudQuota = null;
+    if (quotaCoordinator) {
+      unsubHudQuota = quotaCoordinator.subscribe((msg) => {
+        refreshQuotaBadgesOnly();
+        if (msg && msg.type === 'SHARED_CONFIG_UPDATED' && !msg.isLocal) {
+          const latest = loadSavedConfig(cfgStore, tabStore);
+          rulesState = normalizeGpuTargets(latest);
+          activeBilling = latest.billingType || activeBilling;
+          hud.querySelectorAll('[data-billing-opt]').forEach((b) => {
+            b.classList.toggle('is-selected', b.getAttribute('data-billing-opt') === activeBilling);
+          });
+          const minInp = hud.querySelector('[data-field="minSec"]');
+          const maxInp = hud.querySelector('[data-field="maxSec"]');
+          const whInp = hud.querySelector('[data-field="webhookUrl"]');
+          if (minInp && latest.minIntervalMs) minInp.value = (latest.minIntervalMs / 1000).toFixed(1);
+          if (maxInp && latest.maxIntervalMs) maxInp.value = (latest.maxIntervalMs / 1000).toFixed(1);
+          if (whInp && latest.webhookUrl !== undefined) whInp.value = latest.webhookUrl;
+          renderRulesCards();
+          refreshBudgetSummary();
+          const localRegs = Array.from(selectedRegions);
+          config = Object.assign({}, latest, {
+            targetRegions: localRegs.length > 0 ? localRegs : latest.targetRegions
+          });
+          engine.updateConfig(config);
+          if (engine.getState().running) {
+            if (engine.getState().locked) {
+              engine.stop();
+              appendLog('🛑 其他窗口更新共享配置后，本窗口目标均已满额，自动暂停！', 'info');
+            } else {
+              appendLog('🔄 已同步其他窗口修改的最新显卡目标与计费配置（保留本窗监控大区）', 'info');
+            }
+          }
+        }
+      });
+    }
+
     function validateAndCollectFormConfig() {
       const orderedRegions = [];
       hud.querySelectorAll('[data-region-chip].is-selected').forEach((ch) => {
@@ -2274,45 +3291,93 @@
         return { valid: false, error: '⚠️ 未选中任何监控大区，请至少点击勾选 1 个大区！' };
       }
 
-      let chosenGpu = gpuSelectEl.value;
-      if (chosenGpu === '__custom__') {
-        const rawCustom = (customGpuInputEl.value || '').trim();
-        if (!rawCustom) {
-          return { valid: false, error: '⚠️ 请输入自定义显卡型号（或从下拉框选择预设显卡）！' };
+      const cards = Array.from(rulesContainerEl.querySelectorAll('[data-rule-row]'));
+      const collectedRules = [];
+      const seenGpuKeys = new Set();
+      for (let i = 0; i < cards.length; i++) {
+        const card = cards[i];
+        const prevRule = rulesState[i] || {};
+        const sel = card.querySelector('[data-rule-field="gpuModelSelect"]');
+        const cust = card.querySelector('[data-rule-field="customGpuModel"]');
+        const cntSel = card.querySelector('[data-rule-field="requiredGpuCount"]');
+        const ordInp = card.querySelector('[data-rule-field="targetOrderCount"]');
+        const prInp = card.querySelector('[data-rule-field="maxUnitPrice"]');
+        const d4090 = card.querySelector('[data-rule-field="allow4090D"]');
+
+        let chosenGpu = sel ? sel.value : 'RTX 4090';
+        const isCust = chosenGpu === '__custom__';
+        if (isCust) {
+          const rawCustom = (cust ? cust.value : '').trim();
+          if (!rawCustom) {
+            return { valid: false, error: '⚠️ 第 ' + (i + 1) + ' 条显卡规则的自定义型号为空，请输入显卡型号！' };
+          }
+          chosenGpu = rawCustom;
         }
-        chosenGpu = rawCustom;
+
+        const quotaKey = normalizeGpuQuotaKey(chosenGpu);
+        if (seenGpuKeys.has(quotaKey)) {
+          return {
+            valid: false,
+            error: '⚠️ 存在重复的显卡目标【' + chosenGpu + '】，请合并为一条规则并调大“需抢台数”！'
+          };
+        }
+        seenGpuKeys.add(quotaKey);
+
+        const priceVal = parseFloat(prInp ? prInp.value : '');
+        if (!Number.isFinite(priceVal) || priceVal <= 0) {
+          return { valid: false, error: '⚠️ 【' + chosenGpu + '】的单卡上限必须为大于 0 的数字！' };
+        }
+
+        const reqCnt = Math.max(1, parseInt(cntSel ? cntSel.value : '1', 10) || 1);
+        const ordCnt = Math.max(1, parseInt(ordInp ? ordInp.value : '1', 10) || 1);
+        const caps = Object.assign({}, DEFAULT_PRICE_CAPS, prevRule.priceCapByBilling || {});
+        caps[activeBilling] = priceVal;
+
+        collectedRules.push({
+          id: prevRule.id || 'rule-' + (i + 1),
+          enabled: true,
+          _isCustom: isCust,
+          gpuModel: chosenGpu,
+          requiredGpuCount: reqCnt,
+          targetOrderCount: ordCnt,
+          maxUnitPrice: priceVal,
+          priceCapByBilling: caps,
+          allow4090D: !isCust && /^RTX\s*4090$/i.test(chosenGpu) && Boolean(d4090 && d4090.checked)
+        });
       }
 
-      const priceVal = parseFloat(priceInputEl.value);
-      if (!Number.isFinite(priceVal) || priceVal <= 0) {
-        return { valid: false, error: '⚠️ 单卡价格上限必须为大于 0 的数字！' };
-      }
-      priceCaps[activeBilling] = priceVal;
-
+      rulesState = collectedRules;
+      const primary = collectedRules[0];
       const minSec = parseFloat(hud.querySelector('[data-field="minSec"]').value);
       const maxSec = parseFloat(hud.querySelector('[data-field="maxSec"]').value);
-      const allow4090D =
-        gpuSelectEl.value !== '__custom__' &&
-        /^RTX\s*4090$/i.test(chosenGpu) &&
-        Boolean(hud.querySelector('[data-field="allow4090D"]').checked);
       const webhookUrl = (hud.querySelector('[data-field="webhookUrl"]').value || '').trim();
 
       return {
         valid: true,
         config: Object.assign({}, config, {
           billingType: activeBilling,
-          gpuModel: chosenGpu,
-          requiredGpuCount: selectedGpuCount,
+          gpuModel: primary.gpuModel,
+          requiredGpuCount: primary.requiredGpuCount,
+          maxUnitPrice: primary.maxUnitPrice,
+          maxDailyUnitPrice: primary.maxUnitPrice,
+          priceCapByBilling: Object.assign({}, primary.priceCapByBilling),
+          allow4090D: primary.allow4090D,
+          gpuTargets: collectedRules.map((r) => ({
+            id: r.id,
+            enabled: true,
+            gpuModel: r.gpuModel,
+            requiredGpuCount: r.requiredGpuCount,
+            targetOrderCount: r.targetOrderCount,
+            maxUnitPrice: r.maxUnitPrice,
+            priceCapByBilling: r.priceCapByBilling,
+            allow4090D: r.allow4090D
+          })),
           targetRegions: orderedRegions,
-          maxUnitPrice: priceVal,
-          maxDailyUnitPrice: priceVal,
-          priceCapByBilling: Object.assign({}, priceCaps),
           minIntervalMs: Number.isFinite(minSec) && minSec >= 0.4 ? Math.round(minSec * 1000) : 1000,
           maxIntervalMs:
             Number.isFinite(maxSec) && maxSec >= (Number.isFinite(minSec) ? minSec : 1)
               ? Math.round(maxSec * 1000)
               : Math.max(2000, Number.isFinite(minSec) ? Math.round(minSec * 1000) : 2000),
-          allow4090D,
           webhookUrl
         })
       };
@@ -2325,28 +3390,22 @@
         return;
       }
       config = res.config;
-      saveConfigToStorage(config, cfgStore);
+      saveConfigToStorage(config, cfgStore, tabStore);
+      if (quotaCoordinator) quotaCoordinator.broadcastConfigUpdated();
       engine.updateConfig(config);
       refreshBudgetSummary();
+      refreshQuotaBadgesOnly();
       const bMode = BILLING_MODES[config.billingType];
+      const rulesDesc = config.gpuTargets
+        .map((r) => r.requiredGpuCount + 'x' + r.gpuModel + '*' + r.targetOrderCount + '台(<=￥' + r.maxUnitPrice + ')')
+        .join(' + ');
       appendLog(
         '✅ 已保存：[' +
           bMode.fullLabel +
           '] ' +
-          config.requiredGpuCount +
-          'x ' +
-          config.gpuModel +
-          ' <=￥' +
-          config.maxUnitPrice +
-          '/' +
-          bMode.shortUnit +
-          ' | 区=' +
-          config.targetRegions.join('/') +
-          ' | ' +
-          (config.minIntervalMs / 1000).toFixed(1) +
-          '~' +
-          (config.maxIntervalMs / 1000).toFixed(1) +
-          's',
+          rulesDesc +
+          ' | 本窗大区=' +
+          config.targetRegions.join('/'),
         'success'
       );
     });
@@ -2362,7 +3421,8 @@
           return;
         }
         config = res.config;
-        saveConfigToStorage(config, cfgStore);
+        saveConfigToStorage(config, cfgStore, tabStore);
+        if (quotaCoordinator) quotaCoordinator.broadcastConfigUpdated();
         engine.updateConfig(config);
         refreshBudgetSummary();
         engine.start();
@@ -2400,9 +3460,11 @@
 
     function resetLock() {
       notifier.stopAlarm();
+      if (quotaCoordinator) quotaCoordinator.resetAll();
       breaker.reset();
       engine.stop();
-      appendLog('🔓 已重置防重复下单锁，可重新开始挂机', 'info');
+      refreshQuotaBadgesOnly();
+      appendLog('🔓 已重置全局所有显卡配额锁，所有窗口均可重新挂机', 'info');
     }
 
     hud.querySelector('[data-action="reset-lock"]').addEventListener('click', resetLock);
@@ -2414,25 +3476,26 @@
       foldBtn.textContent = folded ? '展开' : '收起';
     });
 
-    appendLog('就绪：选好大区、显卡、计费方式与上限后点【开始挂机】', 'info');
-    if (breaker.isLocked()) {
-      const rec = breaker.getRecord();
-      appendLog(
-        '🔒 已有抢单锁记录（' + (rec ? rec.region + ' ' + rec.hostName : '已下单') + '），如需再抢一台请点【重置防重锁】',
-        'warn'
-      );
-    }
+    appendLog('就绪：支持添加多种目标显卡并多开窗口分盯各大区', 'info');
 
     return {
       element: hud,
       engine,
       notifier,
       breaker,
+      quotaCoordinator,
       resetLock,
       refreshDiscoveredOptions,
       getConfig: () => Object.assign({}, config),
       destroy: () => {
-        engine.stop();
+        if (unsubHudQuota) {
+          unsubHudQuota();
+          unsubHudQuota = null;
+        }
+        engine.destroy();
+        if (quotaCoordinator && !opts.quotaCoordinator) {
+          quotaCoordinator.destroy();
+        }
         notifier.stopAlarm();
         hud.remove();
       }
@@ -2443,11 +3506,23 @@
     const opts = options || {};
     const hostContainer = container || (typeof document !== 'undefined' ? document.body : null);
     const breaker = opts.breaker || createCircuitBreaker();
+    const quotaCoordinator =
+      opts.quotaCoordinator ||
+      (opts.breaker ? null : createMultiTabQuotaCoordinator({ storage: opts.quotaStorage }));
     const notifier = opts.notifier || createAlarmNotifier({ silentAudio: Boolean(opts.silentAudio) });
     const cfg = loadSavedConfig(opts.configStorage);
 
-    const record = breaker.getRecord();
-    if (!record || record.acknowledged) {
+    const unackedList = quotaCoordinator ? quotaCoordinator.getUnacknowledgedOrders() : [];
+    const legacyRec = breaker.getRecord();
+    const record =
+      unackedList.length > 0
+        ? unackedList[0]
+        : legacyRec && !legacyRec.acknowledged
+        ? legacyRec
+        : null;
+
+    if (!record) {
+      if (quotaCoordinator && !opts.quotaCoordinator) quotaCoordinator.destroy();
       return null;
     }
 
@@ -2499,7 +3574,9 @@
 
     banner.querySelector('[data-action="ack-order"]').addEventListener('click', () => {
       notifier.stopAlarm();
+      if (quotaCoordinator) quotaCoordinator.acknowledgeOrders();
       breaker.acknowledge();
+      if (quotaCoordinator && !opts.quotaCoordinator) quotaCoordinator.destroy();
       banner.remove();
     });
 
@@ -2575,9 +3652,13 @@
   const exported = {
     STORAGE_LOCK_KEY,
     STORAGE_CONFIG_KEY,
+    STORAGE_QUOTA_KEY,
+    STORAGE_TAB_REGIONS_KEY,
     BILLING_MODES,
     DEFAULT_PRICE_CAPS,
     DEFAULT_CONFIG,
+    normalizeGpuQuotaKey,
+    normalizeGpuTargets,
     loadSavedConfig,
     saveConfigToStorage,
     matchTargetRegion,
@@ -2588,6 +3669,7 @@
     parseTotalOrderPrice,
     evaluateHostRow,
     createCircuitBreaker,
+    createMultiTabQuotaCoordinator,
     computeJitterDelay,
     createWorkerTimer,
     createSniperEngine,
