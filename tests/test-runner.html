@@ -1063,6 +1063,141 @@
         hud.destroy();
       });
 
+      // === Plan 2 Final Review Regression Tests ===
+      await test('test_regression_thousand_comma_prices_and_uncalculated_footer', async () => {
+        assertEqual(api.parsePriceByBilling('￥1,580.00/月', 'monthly'), 1580, '包月千分位逗号价格解析');
+        assertEqual(api.parsePriceByBilling('￥15,800/年', 'yearly'), 15800, '包年千分位逗号价格解析');
+        assertEqual(api.parseTotalOrderPrice('费用合计：￥3,160.00 / 月', 'monthly'), 3160, '底部合计千分位逗号解析');
+        assertEqual(api.parseTotalOrderPrice('应付：3,160.50 元', 'monthly'), 3160.5, '无￥符号带元与千分位解析');
+
+        // 底部已渲染合计栏但金额尚在异步计算显示 "--" 时，绝不可跳过护栏盲目下单
+        const mock = mountMockCreatePage(sandbox, {
+          initialBilling: '包日',
+          initialRegion: '重庆A区',
+          imagePreselected: true,
+          hostsByRegion: {
+            '重庆A区': [{ hostName: '重庆308机', gpuName: 'RTX 4090', idle: 2, dailyPrice: 48 }]
+          }
+        });
+        sandbox.addEventListener('click', () => {
+          const pv = sandbox.querySelector('.order-total .price-val');
+          if (pv) pv.textContent = '￥-- / 日';
+        });
+        const engine = api.createSniperEngine({
+          root: sandbox,
+          config: api.DEFAULT_CONFIG,
+          breaker: api.createCircuitBreaker(createMemStorage())
+        });
+        const r = await engine.step();
+        assert(r !== 'ORDERED', '底部合计金额尚未算出(￥--)时不得盲目提交');
+        assertEqual(mock.state.createClickCount, 0);
+      });
+
+      await test('test_regression_gpu_compact_and_compound_variant_suffixes', () => {
+        assertEqual(api.matchGpuModel('L40 (48GB)', { gpuModel: 'L40' }), true);
+        assertEqual(api.matchGpuModel('L40S (48GB)', { gpuModel: 'L40' }), false, '选 L40 不可误匹配 L40S');
+        assertEqual(api.matchGpuModel('L40 S 48G', { gpuModel: 'L40' }), false, '选 L40 不可误匹配 L40 S');
+        assertEqual(api.matchGpuModel('Tesla V100-32GB', { gpuModel: 'V100' }), true);
+        assertEqual(api.matchGpuModel('Tesla V100S-32GB', { gpuModel: 'V100' }), false, '选 V100 不可误匹配 V100S');
+        assertEqual(api.matchGpuModel('A10G (24GB)', { gpuModel: 'A10' }), false, '选 A10 不可误匹配 A10G');
+        assertEqual(api.matchGpuModel('RTX 4070 Ti (12GB)', { gpuModel: 'RTX 4070 Ti' }), true);
+        assertEqual(api.matchGpuModel('RTX 4070 Ti SUPER (16GB)', { gpuModel: 'RTX 4070 Ti' }), false, '选 4070 Ti 不可误匹配 4070 Ti SUPER');
+        assertEqual(api.matchGpuModel('RTX 3080 Ti 12G', { gpuModel: 'RTX 3080Ti' }), true, '无空格 3080Ti 可正常匹配');
+        assertEqual(api.matchGpuModel('A100 SXM4 80GB', { gpuModel: 'A100' }), true, 'A100 SXM4 不得被 S 后缀误伤');
+      });
+
+      await test('test_regression_hud_empty_custom_gpu_blocked_and_live_hot_reload_and_async_discovery', async () => {
+        // 初始页面尚未异步渲染完真实地区与 GPU（且使用通用 .el-form-item 而非私有 class）
+        sandbox.innerHTML = '<div class="real-autodl-dom"><div class="el-form-item"><label class="el-form-item__label">计费方式</label><label class="el-radio-button is-active"><span class="el-radio-button__inner">包日</span></label></div></div>';
+        const hud = api.mountHudPanel(sandbox, {
+          root: sandbox,
+          configStorage: createMemStorage(),
+          lockStorage: createMemStorage(),
+          silentAudio: true
+        });
+        const panel = sandbox.querySelector('#autodl-sniper-hud');
+
+        // 1. 选择“自定义型号...”但留空时，点击保存或开始挂机必须报错拦截，绝不可静默回退去抢 RTX 4090
+        const gpuSelect = panel.querySelector('[data-field="gpuModelSelect"]');
+        const customInput = panel.querySelector('[data-field="customGpuModel"]');
+        gpuSelect.value = '__custom__';
+        gpuSelect.dispatchEvent(new Event('change', { bubbles: true }));
+        customInput.value = '   ';
+        panel.querySelector('[data-action="toggle-run"]').click();
+        assertEqual(hud.engine.getState().running, false, '自定义显卡留空时必须阻止启动');
+
+        // 2. 模拟 Vue SPA 异步渲染出真实通用表单结构的新大区“芜湖B区”与新显卡“B200”
+        const asyncRegionRow = document.createElement('div');
+        asyncRegionRow.className = 'el-form-item';
+        asyncRegionRow.innerHTML = '<label class="el-form-item__label">地区</label><label class="el-radio-button is-active"><span class="el-radio-button__inner">芜湖B区</span></label>';
+        const asyncGpuRow = document.createElement('div');
+        asyncGpuRow.className = 'el-form-item';
+        asyncGpuRow.innerHTML = '<label class="el-form-item__label">GPU类型</label><label class="el-checkbox"><span class="el-checkbox__label">B200 (8)</span></label>';
+        sandbox.querySelector('.real-autodl-dom').appendChild(asyncRegionRow);
+        sandbox.querySelector('.real-autodl-dom').appendChild(asyncGpuRow);
+
+        hud.refreshDiscoveredOptions();
+        assert(panel.querySelector('[data-region-chip="芜湖B区"]'), '异步渲染的新大区应动态补全为胶囊');
+        assert(Array.from(gpuSelect.options).some((o) => o.value === 'B200'), '通用 .el-form-item 下的新显卡 B200 应动态补全进下拉框');
+
+        // 3. 挂机运行中切换面板卡数或显卡时实时热同步到 engine
+        gpuSelect.value = 'B200';
+        gpuSelect.dispatchEvent(new Event('change', { bubbles: true }));
+        panel.querySelector('[data-action="toggle-run"]').click();
+        assertEqual(hud.engine.getState().running, true);
+        panel.querySelector('[data-gpu-count="4"]').click();
+        assertEqual(hud.getConfig().requiredGpuCount, 4, '运行中点击4卡应实时热更新配置');
+        hud.destroy();
+      });
+
+      await test('test_regression_billing_discount_badges_and_programmatic_default_cap_and_unsupported_stops_timer', async () => {
+        // 1. 包月带折扣角标 "包月8.8折" 仍能识别切换
+        const mockPromo = mountMockCreatePage(sandbox, {
+          initialBilling: '按量计费',
+          initialRegion: '重庆A区',
+          hostsByRegion: {}
+        });
+        const monthInner = sandbox.querySelector('[data-billing="包月"] .el-radio-button__inner');
+        if (monthInner) monthInner.textContent = '包月8.8折';
+        const engPromo = api.createSniperEngine({
+          root: sandbox,
+          config: { billingType: 'monthly', targetRegions: ['重庆A区'] },
+          breaker: api.createCircuitBreaker(createMemStorage())
+        });
+        assertEqual(await engPromo.step(), 'SWITCHED_BILLING_MODE', '包月8.8折按钮必须正常识别');
+
+        // 2. 编程式调用仅传 billingType: 'payg' 未传 maxUnitPrice 时，默认上限应为 3.5 元/时而非 50 元/时
+        mountMockCreatePage(sandbox, {
+          initialBilling: '按量计费',
+          initialRegion: '西北B区',
+          imagePreselected: true,
+          hostsByRegion: {
+            '西北B区': [{ hostName: '高价机', gpuName: 'RTX 4090', idle: 2, hourlyPrice: 12.0 }]
+          }
+        });
+        const engPayg = api.createSniperEngine({
+          root: sandbox,
+          config: { billingType: 'payg', targetRegions: ['西北B区'] },
+          breaker: api.createCircuitBreaker(createMemStorage())
+        });
+        assertEqual(await engPayg.step(), 'ROTATED_REGION', '按量默认上限 3.5 元/时必须拒绝 12 元/时的高价卡');
+
+        // 3. 页面不支持包年时，start() 触发 BILLING_OPTION_UNSUPPORTED 后应自动停止定时器防刷屏
+        mountMockCreatePage(sandbox, {
+          initialBilling: '包月',
+          initialRegion: '重庆A区',
+          billingOptions: ['按量计费', '包日', '包周', '包月']
+        });
+        const engYear = api.createSniperEngine({
+          root: sandbox,
+          config: { billingType: 'yearly', targetRegions: ['重庆A区'] },
+          breaker: api.createCircuitBreaker(createMemStorage())
+        });
+        engYear.start();
+        await new Promise((r) => setTimeout(r, 80));
+        assertEqual(engYear.getState().running, false, '不支持包年时应自动停止轮询防日志刷屏');
+      });
+
       summaryEl.dataset.status = failed === 0 ? 'pass' : 'fail';
       summaryEl.textContent = (failed === 0 ? 'ALL PASS' : 'FAILED') + ' | Passed: ' + passed + ', Failed: ' + failed;
 
