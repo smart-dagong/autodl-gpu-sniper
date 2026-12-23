@@ -1680,6 +1680,349 @@
         assertEqual(createdClicked, 1);
       });
 
+      // === v2.1.0 Independent Code Review Regression Tests ===
+      await test('test_regression_el_select_toggle_no_double_click_and_split_span_footer_and_async_vue_row_amount', async () => {
+        // 复刻真实 Vue + Element UI 细节：
+        // 1. <div class="el-table"><table class="el-table__body"> (table 本身无 .el-table)
+        // 2. .el-select 绑定 toggleMenu：点击内部 input 冒泡到 .el-select，若连点 .el-select + input 会一开一关抵消！
+        // 3. 3 个独立空的 .el-select（框架/版本/CUDA），前一个关闭时菜单 DOM 延迟 150ms 才隐藏
+        // 4. 主机行选行事件绑在第一列 .custom-radio-dot 上；GPU 数量点击后 12ms 异步更新 .is-active
+        // 5. 底部栏 "配置费用：" 独立包在子 <span class="lbl"> 中，金额在相邻兄弟 <span class="val">
+        sandbox.innerHTML =
+          '<div class="vue-app">' +
+            '<div class="el-form-item"><label class="el-form-item__label">计费方式</label>' +
+              '<label class="el-radio-button is-active"><span class="el-radio-button__inner">按量计费</span></label>' +
+            '</div>' +
+            '<div class="el-form-item"><label class="el-form-item__label">选择地区：</label>' +
+              '<label class="el-radio-button is-active"><span class="el-radio-button__inner">宿迁区</span></label>' +
+            '</div>' +
+            '<div class="el-form-item"><label class="el-form-item__label">GPU数量：</label>' +
+              '<label class="el-radio-button is-active" data-amt="1"><span class="el-radio-button__inner">1</span></label>' +
+              '<label class="el-radio-button" data-amt="2"><span class="el-radio-button__inner">2</span></label>' +
+            '</div>' +
+            '<div class="el-form-item"><label class="el-form-item__label">选择主机：</label>' +
+              '<div class="el-table"><table class="el-table__body"><tbody>' +
+                '<tr class="el-table__row" id="row-064">' +
+                  '<td class="col-radio"><div class="cell"><span class="custom-radio-dot" id="dot-064"></span><span>064机</span></div></td>' +
+                  '<td><div>MTT S4000</div><div>48GB</div></td>' +
+                  '<td>2 / 8</td>' +
+                  '<td>￥1.86/时</td>' +
+                '</tr>' +
+              '</tbody></table></div>' +
+            '</div>' +
+            '<div class="el-form-item"><label class="el-form-item__label">选择镜像：</label>' +
+              '<span class="el-tabs__item is-active">基础镜像</span>' +
+              '<div class="el-select" data-sel-idx="0"><input class="el-input__inner" readonly placeholder="请选择框架名称" value="" /></div>' +
+              '<div class="el-select" data-sel-idx="1"><input class="el-input__inner" readonly placeholder="请选择框架版本" value="" /></div>' +
+              '<div class="el-select" data-sel-idx="2"><input class="el-input__inner" readonly placeholder="请选择MUSA版本" value="" /></div>' +
+            '</div>' +
+            '<div class="bottom-bar">' +
+              '<div class="fee-group">' +
+                '<span class="lbl">日常费用：</span><span class="val">￥0.00</span><span class="u">/日</span>' +
+                '<span class="lbl">配置费用：</span><span class="val" id="live-fee-val">￥1.86</span><span class="u">/时</span>' +
+              '</div>' +
+              '<button type="button" class="el-button el-button--primary" id="vue-create-btn"><span>创建并开机</span></button>' +
+            '</div>' +
+            '<ul class="el-select-dropdown__list" data-menu-idx="0" style="display:none">' +
+              '<li class="el-select-dropdown__item"><span>TensorFlow</span></li>' +
+              '<li class="el-select-dropdown__item"><span>PyTorch</span></li>' +
+            '</ul>' +
+            '<ul class="el-select-dropdown__list" data-menu-idx="1" style="display:none">' +
+              '<li class="el-select-dropdown__item"><span>2.1.0</span></li>' +
+            '</ul>' +
+            '<ul class="el-select-dropdown__list" data-menu-idx="2" style="display:none">' +
+              '<li class="el-select-dropdown__item"><span>musa-3.1</span></li>' +
+            '</ul>' +
+          '</div>';
+
+        let rowSelected = false;
+        sandbox.querySelector('.col-radio').addEventListener('click', () => { rowSelected = true; });
+
+        // 模拟 Vue 异步 nextTick 更新 GPU 数量按钮 .is-active 与底部价格
+        sandbox.querySelectorAll('[data-amt]').forEach((btn) => {
+          btn.addEventListener('click', () => {
+            const amt = Number(btn.getAttribute('data-amt'));
+            setTimeout(() => {
+              sandbox.querySelectorAll('[data-amt]').forEach((b) => b.classList.remove('is-active'));
+              btn.classList.add('is-active');
+              sandbox.querySelector('#live-fee-val').textContent = '￥' + (1.86 * amt).toFixed(2);
+            }, 12);
+          });
+        });
+
+        // 模拟真实 Element UI el-select @click="toggleMenu"（连点两次会关掉！）
+        sandbox.querySelectorAll('.el-select').forEach((sel) => {
+          const idx = sel.getAttribute('data-sel-idx');
+          const menu = sandbox.querySelector('[data-menu-idx="' + idx + '"]');
+          const inp = sel.querySelector('input');
+          let isOpen = false;
+          sel.addEventListener('click', () => {
+            isOpen = !isOpen;
+            menu.style.display = isOpen ? 'block' : 'none';
+          });
+          menu.querySelectorAll('.el-select-dropdown__item').forEach((item) => {
+            item.addEventListener('click', () => {
+              inp.value = item.textContent.trim();
+              isOpen = false;
+              // 模拟 Element UI 下拉关闭 150ms 过渡动画（期间旧 menu 仍处于 display:block）
+              setTimeout(() => { menu.style.display = 'none'; }, 150);
+            });
+          });
+        });
+
+        let createClicks = 0;
+        sandbox.querySelector('#vue-create-btn').addEventListener('click', () => { createClicks++; });
+
+        const engine = api.createSniperEngine({
+          root: sandbox,
+          quotaCoordinator: api.createMultiTabQuotaCoordinator({ storage: createMemStorage(), tabId: 'vue-real' }),
+          config: {
+            billingType: 'payg',
+            targetRegions: ['宿迁区'],
+            gpuTargets: [
+              { id: 'r1', enabled: true, gpuModel: 'MTT S4000', requiredGpuCount: 2, targetOrderCount: 1, maxUnitPrice: 2.0 }
+            ]
+          }
+        });
+
+        const res = await engine.step();
+        assertEqual(res, 'ORDERED', '真实 Element UI el-select + 分离 span 配置费用 + 异步卡数下必须一次下单成功');
+        assertEqual(rowSelected, true, '必须点中第一列触发主机行选中');
+        const filledVals = Array.from(sandbox.querySelectorAll('.el-select input')).map((i) => i.value);
+        assertEqual(JSON.stringify(filledVals), JSON.stringify(['PyTorch', '2.1.0', 'musa-3.1']), '3 级 el-select 必须依次展开并填满');
+        assertEqual(createClicks, 1);
+      });
+
+      await test('test_regression_delayed_post_create_error_rolls_back_quota_and_revives_peer_stopped_tabs', async () => {
+        sandbox.innerHTML = '<div id="delay-tab-a"></div><div id="delay-tab-b"></div>';
+        const stageA = sandbox.querySelector('#delay-tab-a');
+        const stageB = sandbox.querySelector('#delay-tab-b');
+
+        mountMockCreatePage(stageA, {
+          initialBilling: '包日',
+          initialRegion: '西北B区',
+          imagePreselected: true,
+          hostsByRegion: {
+            '西北B区': [{ hostName: '秒光101机', gpuName: 'RTX 4090 (24GB)', idle: 2, dailyPrice: 48.0 }]
+          }
+        });
+        mountMockCreatePage(stageB, {
+          initialBilling: '包日',
+          initialRegion: '北京B区',
+          imagePreselected: true,
+          hostsByRegion: { '北京B区': [] }
+        });
+
+        // 模拟真实网络 140ms RTT 后后端返回非常规错误文案 "空闲GPU数量不足，请重新选择"（使用事件委托避免选行/选卡数 render() 重建按钮冲掉监听）
+        stageA.addEventListener('click', (ev) => {
+          if (ev.target && ev.target.closest && ev.target.closest('.create-btn')) {
+            setTimeout(() => {
+              const toast = document.createElement('div');
+              toast.className = 'el-message--error';
+              toast.textContent = '空闲GPU数量不足，请重新选择主机';
+              stageA.appendChild(toast);
+            }, 140);
+          }
+        });
+
+        const sharedStore = createMemStorage();
+        const bus = createMockBroadcastBus();
+        const coordA = api.createMultiTabQuotaCoordinator({ storage: sharedStore, channel: bus.createChannel('tabA'), tabId: 'tabA' });
+        const coordB = api.createMultiTabQuotaCoordinator({ storage: sharedStore, channel: bus.createChannel('tabB'), tabId: 'tabB' });
+
+        let alarmCountA = 0;
+        const ruleCfg = {
+          billingType: 'daily',
+          minIntervalMs: 1500,
+          maxIntervalMs: 2000,
+          gpuTargets: [{ id: 'r1', enabled: true, gpuModel: 'RTX 4090', requiredGpuCount: 2, targetOrderCount: 1, maxUnitPrice: 50 }]
+        };
+        const engineA = api.createSniperEngine({
+          root: stageA,
+          config: Object.assign({}, ruleCfg, { targetRegions: ['西北B区'] }),
+          quotaCoordinator: coordA,
+          onSuccess: () => { alarmCountA++; }
+        });
+        const engineB = api.createSniperEngine({
+          root: stageB,
+          config: Object.assign({}, ruleCfg, { targetRegions: ['北京B区'] }),
+          quotaCoordinator: coordB
+        });
+
+        // 先让窗口 B 进入真实挂机运行态
+        engineB.start();
+        await new Promise((r) => setTimeout(r, 30));
+        assertEqual(engineB.getState().running, true, '窗口 B 初始处于轮询运行态');
+
+        // 窗口 A 尝试抢单 -> 预占配额瞬间会把窗口 B 急停，随后 140ms 后端报错回滚 -> 窗口 B 必须自动复活继续轮询！
+        const resA = await engineA.step();
+        assertEqual(resA, 'ORDER_REJECTED_RETRY', '140ms 网络 RTT 返回的错误 Toast 必须被捕获并回滚');
+        assertEqual(alarmCountA, 0, '后端拒单时绝不可误报响铃或推送假 Webhook');
+        assertEqual(coordA.getClaimedCount('RTX 4090'), 0, '配额必须回滚归零');
+        assertEqual(engineB.getState().running, true, '配额回滚后，此前被乐观广播急停的兄弟窗口 B 必须自动恢复轮询');
+
+        engineA.destroy();
+        engineB.destroy();
+      });
+
+      await test('test_regression_running_tabs_hot_sync_shared_config_and_immediate_tab_region_persist_and_duplicate_gpu_guard', () => {
+        sandbox.innerHTML = '<div id="sync-w1"></div><div id="sync-w2"></div>';
+        const w1 = sandbox.querySelector('#sync-w1');
+        const w2 = sandbox.querySelector('#sync-w2');
+        mountMockCreatePage(w1, { initialBilling: '包日', initialRegion: '西北B区' });
+        mountMockCreatePage(w2, { initialBilling: '包日', initialRegion: '重庆A区' });
+
+        const sharedLocal = createMemStorage();
+        const s1 = createMemStorage();
+        const s2 = createMemStorage();
+        const bus = createMockBroadcastBus();
+
+        const hud1 = api.mountHudPanel(w1, {
+          root: w1,
+          configStorage: sharedLocal,
+          tabSessionStorage: s1,
+          quotaStorage: sharedLocal,
+          channel: bus.createChannel('w1'),
+          tabId: 'w1',
+          silentAudio: true
+        });
+        let hud2 = api.mountHudPanel(w2, {
+          root: w2,
+          configStorage: sharedLocal,
+          tabSessionStorage: s2,
+          quotaStorage: sharedLocal,
+          channel: bus.createChannel('w2'),
+          tabId: 'w2',
+          silentAudio: true
+        });
+
+        const p1 = w1.querySelector('#autodl-sniper-hud');
+        let p2 = w2.querySelector('#autodl-sniper-hud');
+
+        // 1. 窗口 1 只选西北B区并【开始挂机】（处于 running === true 状态）
+        p1.querySelector('[data-action="regions-clear"]').click();
+        p1.querySelector('[data-region-chip="西北B区"]').click();
+        p1.querySelector('[data-action="toggle-run"]').click();
+        assertEqual(hud1.engine.getState().running, true);
+
+        // 2. 窗口 2 仅点击大区胶囊切到“重庆A区”（不点保存！），立即模拟 F5 刷新 -> sessionStorage 必须已实时记住重庆A区
+        p2.querySelector('[data-action="regions-clear"]').click();
+        p2.querySelector('[data-region-chip="重庆A区"]').click();
+        hud2.destroy();
+        hud2 = api.mountHudPanel(w2, {
+          root: w2,
+          configStorage: sharedLocal,
+          tabSessionStorage: s2,
+          quotaStorage: sharedLocal,
+          channel: bus.createChannel('w2b'),
+          tabId: 'w2b',
+          silentAudio: true
+        });
+        p2 = w2.querySelector('#autodl-sniper-hud');
+        assertEqual(JSON.stringify(hud2.getConfig().targetRegions), JSON.stringify(['重庆A区']), '未点保存仅点胶囊后 F5 刷新也必须保住本窗大区');
+
+        // 3. 验证同机张数下拉支持 10 / 12 卡，并在窗口 2 新增 A800 (10张/台) 保存 -> 正在运行中的窗口 1 必须热同步新规则且保住西北B区！
+        p2.querySelector('[data-action="add-gpu-rule"]').click();
+        const cards2 = p2.querySelectorAll('[data-rule-row]');
+        const sel1 = cards2[1].querySelector('[data-rule-field="gpuModelSelect"]');
+        const cnt1 = cards2[1].querySelector('[data-rule-field="requiredGpuCount"]');
+        assert(Array.from(cnt1.options).some((o) => o.value === '10') && Array.from(cnt1.options).some((o) => o.value === '12'), '同机张数下拉必须支持 10 卡与 12 卡');
+        sel1.value = 'A800';
+        sel1.dispatchEvent(new Event('change', { bubbles: true }));
+        cnt1.value = '10';
+        cnt1.dispatchEvent(new Event('change', { bubbles: true }));
+        p2.querySelector('[data-action="save-config"]').click();
+
+        assertEqual(hud1.getConfig().gpuTargets.length, 2, '正在运行中的窗口 1 必须实时热同步到 2 条显卡规则');
+        assertEqual(hud1.getConfig().gpuTargets[1].gpuModel, 'A800');
+        assertEqual(hud1.getConfig().gpuTargets[1].requiredGpuCount, 10);
+        assertEqual(JSON.stringify(hud1.getConfig().targetRegions), JSON.stringify(['西北B区']), '热同步共享规则不得覆盖窗口 1 的西北B区');
+
+        // 4. 重复添加相同显卡型号（两条均为 RTX 4090）时必须拦截提示
+        sel1.value = 'RTX 4090';
+        sel1.dispatchEvent(new Event('change', { bubbles: true }));
+        p2.querySelector('[data-action="save-config"]').click();
+        assertEqual(hud2.getConfig().gpuTargets[1].gpuModel, 'A800', '重复型号保存必须被拦截而不写入脏配置');
+
+        hud1.destroy();
+        hud2.destroy();
+      });
+
+      await test('test_regression_single_region_refresh_passes_remaining_rules_and_gpu_filter_unchecks_fulfilled_or_falls_back_all', async () => {
+        // 场景 A：页面有 [全部, RTX 4090, A800] 复选框，RTX 4090 已满额仅剩 A800，且当前单勾了 RTX 4090
+        // 必须取消勾选 RTX 4090、勾选 A800，且单区借道刷新后保持 A800 而不退回“全部”造成乒乓空拍
+        sandbox.innerHTML =
+          '<div class="filter-test">' +
+            '<div class="el-form-item"><label class="el-form-item__label">计费方式</label>' +
+              '<label class="el-radio-button is-active"><span class="el-radio-button__inner">包日</span></label>' +
+            '</div>' +
+            '<div class="el-form-item"><label class="el-form-item__label">选择地区</label>' +
+              '<label class="el-radio-button" data-r="西北B区"><span class="el-radio-button__inner">西北B区</span></label>' +
+              '<label class="el-radio-button is-active" data-r="重庆A区"><span class="el-radio-button__inner">重庆A区</span></label>' +
+            '</div>' +
+            '<div class="el-form-item"><label class="el-form-item__label">GPU型号</label>' +
+              '<label class="el-checkbox" data-g="全部"><span class="el-checkbox__label">全部</span></label>' +
+              '<label class="el-checkbox is-checked" data-g="RTX 4090"><span class="el-checkbox__label">RTX 4090 (0/16)</span></label>' +
+              '<label class="el-checkbox" data-g="A800"><span class="el-checkbox__label">A800 (0/8)</span></label>' +
+            '</div>' +
+            '<div class="el-table"><table class="el-table__body"><tbody></tbody></table></div>' +
+          '</div>';
+
+        sandbox.querySelectorAll('[data-r]').forEach((rb) => {
+          rb.addEventListener('click', () => {
+            sandbox.querySelectorAll('[data-r]').forEach((x) => x.classList.remove('is-active'));
+            rb.classList.add('is-active');
+          });
+        });
+        sandbox.querySelectorAll('[data-g]').forEach((cb) => {
+          cb.addEventListener('click', () => {
+            const g = cb.getAttribute('data-g');
+            if (g === '全部') {
+              sandbox.querySelectorAll('[data-g]').forEach((x) => x.classList.remove('is-checked'));
+              cb.classList.add('is-checked');
+            } else {
+              sandbox.querySelector('[data-g="全部"]').classList.remove('is-checked');
+              cb.classList.toggle('is-checked');
+            }
+          });
+        });
+
+        const store = createMemStorage();
+        const coord = api.createMultiTabQuotaCoordinator({ storage: store, tabId: 'f1' });
+        const twoRules = [
+          { id: 'r1', enabled: true, gpuModel: 'RTX 4090', requiredGpuCount: 2, targetOrderCount: 1, maxUnitPrice: 50 },
+          { id: 'r2', enabled: true, gpuModel: 'A800', requiredGpuCount: 1, targetOrderCount: 1, maxUnitPrice: 100 }
+        ];
+        // 先让 RTX 4090 满额
+        coord.tryClaimQuota(twoRules[0], { region: '西北B区', hostName: '101机' });
+
+        const engine = api.createSniperEngine({
+          root: sandbox,
+          quotaCoordinator: coord,
+          config: { billingType: 'daily', targetRegions: ['重庆A区'], gpuTargets: twoRules }
+        });
+
+        // 第一拍：应取消已满额的 RTX 4090 并勾选未满额的 A800
+        const s1 = await engine.step();
+        assertEqual(s1, 'SWITCHED_GPU_FILTER');
+        assert(!sandbox.querySelector('[data-g="RTX 4090"]').classList.contains('is-checked'), '必须取消已满额的 RTX 4090 复选框');
+        assert(sandbox.querySelector('[data-g="A800"]').classList.contains('is-checked'), '必须勾选未满额的 A800 复选框');
+
+        // 第二拍：单大区借道刷新后，必须继续保持 A800 选中，绝不能被 forceRefreshSingleRegion 误切回“全部”！
+        const s2 = await engine.step();
+        assertEqual(s2, 'ROTATED_REGION');
+        assert(!sandbox.querySelector('[data-g="全部"]').classList.contains('is-checked'), '单区刷新后不得误切回全部引发乒乓空拍');
+        assert(sandbox.querySelector('[data-g="A800"]').classList.contains('is-checked'), '单区刷新后仍应保持 A800 筛选');
+
+        // 场景 B：若该大区根本没有 A800 复选框且此前卡在 RTX 4090 上 -> 必须自动切回“全部”
+        sandbox.querySelector('[data-g="A800"]').remove();
+        sandbox.querySelector('[data-g="RTX 4090"]').classList.add('is-checked');
+        const s3 = await engine.step();
+        assertEqual(s3, 'SWITCHED_GPU_FILTER', '当前区无目标卡筛选项且卡在旧筛选项时应自动切回全部');
+        assert(sandbox.querySelector('[data-g="全部"]').classList.contains('is-checked'), '已自动切回全部解除旧卡死锁');
+        engine.destroy();
+      });
+
       summaryEl.dataset.status = failed === 0 ? 'pass' : 'fail';
       summaryEl.textContent = (failed === 0 ? 'ALL PASS' : 'FAILED') + ' | Passed: ' + passed + ', Failed: ' + failed;
 

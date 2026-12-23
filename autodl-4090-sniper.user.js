@@ -707,12 +707,15 @@
     if (!text) return null;
     const s = String(text);
     const targetSlice = extractAfterTotalKeyword(s);
+    const m = targetSlice.match(TOTAL_AMOUNT_RE);
     const mode = BILLING_MODES[billingType || 'daily'];
-    if (mode && mode.conflictFooterUnit.test(targetSlice)) {
+    if (!m) {
       return null;
     }
-    const m = targetSlice.match(TOTAL_AMOUNT_RE);
-    if (!m) return null;
+    const unitWindow = targetSlice.slice(0, m.index + m[0].length + 14);
+    if (mode && mode.conflictFooterUnit.test(unitWindow)) {
+      return null;
+    }
     const rawNum = m[1] || m[2];
     const val = parseFloat(String(rawNum).replace(/,/g, ''));
     if (!Number.isFinite(val) || val <= 0) return null;
@@ -731,8 +734,8 @@
     if (/(?:不可租|租期不足|已售罄|维护中)/.test(rowText)) {
       return true;
     }
-    const radioWrap = rowEl.querySelector('.el-radio, .el-checkbox');
-    if (radioWrap && radioWrap.classList.contains('is-disabled')) {
+    const radioWrap = rowEl.querySelector('.el-radio, .el-checkbox, [class*="radio"]');
+    if (radioWrap && (radioWrap.classList.contains('is-disabled') || radioWrap.classList.contains('disabled'))) {
       return true;
     }
     const input = rowEl.querySelector('input[type="radio"], input[type="checkbox"]');
@@ -1113,6 +1116,22 @@
     return merged;
   }
 
+  function isRegionOptionNode(el, rawTxt) {
+    if (!el) return false;
+    const cleanTxt = String(rawTxt !== undefined ? rawTxt : el.textContent || '')
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (!cleanTxt || cleanTxt === '全部' || cleanTxt.length > 14) return false;
+    if (/(?:计费|按量|包日|包周|包月|包年|基础镜像|社区镜像|我的镜像)/.test(cleanTxt)) return false;
+    const row = el.closest && el.closest('.region-section, .el-form-item, .form-row');
+    if (row && !row.querySelector('table, .el-table')) {
+      if (row.classList.contains('region-section') || /(?:选择地区|地区\s*[:：]?)/.test(row.textContent || '')) {
+        return true;
+      }
+    }
+    return /(?:西北|北京|重庆|内蒙|广东|佛山|芜湖|上海|南京|宿迁|贵阳|成都|专区|企业区|[A-Z]区)/.test(cleanTxt);
+  }
+
   function createSniperEngine(options) {
     const opts = options || {};
     const root = opts.root || (typeof document !== 'undefined' ? document : null);
@@ -1121,9 +1140,11 @@
     const breaker = opts.breaker || createCircuitBreaker();
     const onLog = typeof opts.onLog === 'function' ? opts.onLog : function () {};
     const onSuccess = typeof opts.onSuccess === 'function' ? opts.onSuccess : function () {};
+    const onOrderRollback = typeof opts.onOrderRollback === 'function' ? opts.onOrderRollback : function () {};
     const onStateChange = typeof opts.onStateChange === 'function' ? opts.onStateChange : function () {};
 
     let stepInFlight = false;
+    let stoppedByPeerClaim = false;
     const state = {
       pollCount: 0,
       currentRegion: '',
@@ -1196,10 +1217,10 @@
       for (let i = 0; i < candidates.length; i++) {
         const el = candidates[i];
         if (el.closest && el.closest('#autodl-sniper-hud')) continue;
+        if (el.closest && el.closest('table, .el-table')) continue;
         const txt = (el.textContent || '').replace(/\s+/g, ' ').trim();
         if (!txt) continue;
-        const isRegionLike = /(?:西北|北京|重庆|内蒙|广东|佛山|芜湖|上海|南京|专区|企业区|[A-Z]区)/.test(txt);
-        if (isRegionLike && isOptionActive(el)) {
+        if (isRegionOptionNode(el, txt) && isOptionActive(el)) {
           activeAnyRegionText = txt;
         }
         const matchedName = matchTargetRegion(txt, config.targetRegions);
@@ -1218,18 +1239,42 @@
       return { ordered, activeAnyRegionText };
     }
 
+    function collectGpuFilterItems() {
+      const filterRows = Array.from(root.querySelectorAll('.gpu-filter-section, .el-form-item, .form-row')).filter((row) => {
+        if (row.closest && row.closest('#autodl-sniper-hud')) return false;
+        if (row.querySelector('table, .el-table')) return false;
+        if (row.classList.contains('gpu-filter-section')) return true;
+        return /(?:GPU\s*类型|GPU\s*型号|显卡型号|显卡类型)/i.test(row.textContent || '');
+      });
+      if (filterRows.length > 0) {
+        const scopedItems = [];
+        filterRows.forEach((r) => {
+          Array.from(r.querySelectorAll('.el-checkbox, .el-radio-button, .gpu-filter-btn')).forEach((el) => {
+            if (scopedItems.indexOf(el) === -1) scopedItems.push(el);
+          });
+        });
+        return scopedItems;
+      }
+      return Array.from(root.querySelectorAll('.el-checkbox, .el-radio-button, .gpu-filter-btn')).filter((el) => {
+        if (el.closest && el.closest('#autodl-sniper-hud')) return false;
+        if (el.closest && el.closest('table, .el-table')) return false;
+        return true;
+      });
+    }
+
     // 返回是否触发了筛选项变更（触发变更时需等待下一拍表格刷新）
     function findGpuFilterButtons(activeRule) {
-      const items = Array.from(root.querySelectorAll('.el-checkbox, .el-radio-button, .gpu-filter-btn'));
+      const items = collectGpuFilterItems();
       const targetModel = String((activeRule && activeRule.gpuModel) || config.gpuModel || 'RTX 4090').trim();
+      const ruleAllow4090D = activeRule ? Boolean(activeRule.allow4090D) : Boolean(config.allow4090D);
       let primaryBtn = null;
       let btn4090D = null;
       let fallbackToggleBtn = null;
+      let totalModelCount = 0;
+      const otherCheckedBoxes = [];
 
       for (let i = 0; i < items.length; i++) {
         const el = items[i];
-        if (el.closest && el.closest('#autodl-sniper-hud')) continue;
-        if (el.closest && el.closest('table, .el-table')) continue;
         const rawTxt = readCleanNodeText(el);
         const cleanLabel = rawTxt
           .replace(/\s*[\(（\[][\d\s\/]+[\)）\]]\s*$/, '')
@@ -1239,13 +1284,20 @@
           if (!isControlDisabled(el)) fallbackToggleBtn = el;
           continue;
         }
-        if (matchGpuModel(cleanLabel, { gpuModel: targetModel, allow4090D: false })) {
+        totalModelCount++;
+        const isPrimary = matchGpuModel(cleanLabel, { gpuModel: targetModel, allow4090D: false });
+        const is4090D = /^RTX\s*4090\s*D$/i.test(cleanLabel);
+        if (isPrimary) {
           primaryBtn = el;
-        } else if (/^RTX\s*4090\s*D$/i.test(cleanLabel)) {
+        } else if (is4090D) {
           btn4090D = el;
         }
+        const allowedAs4090D = is4090D && /4090$/i.test(targetModel) && ruleAllow4090D;
+        if (!isPrimary && !allowedAs4090D && el.classList.contains('el-checkbox') && !isControlDisabled(el) && isOptionActive(el)) {
+          otherCheckedBoxes.push(el);
+        }
       }
-      return { primaryBtn, btn4090D, fallbackToggleBtn, targetModel };
+      return { primaryBtn, btn4090D, fallbackToggleBtn, targetModel, totalModelCount, otherCheckedBoxes };
     }
 
     function syncGpuModelFilter(remainingRules) {
@@ -1261,24 +1313,49 @@
       }
 
       const singleRule = rules[0];
-      const { primaryBtn, btn4090D, targetModel } = findGpuFilterButtons(singleRule);
+      const ruleAllow4090D = singleRule ? Boolean(singleRule.allow4090D) : Boolean(config.allow4090D);
+      const initial = findGpuFilterButtons(singleRule);
+
+      // 若当前大区根本没有该未满额显卡的筛选项（例如 4090 已抢满剩 A800，而当前区只有 4090 且此前被勾选），自动切回“全部”避免死卡在旧型号上
+      if (!initial.primaryBtn) {
+        if (initial.otherCheckedBoxes.length > 0 && initial.fallbackToggleBtn && !isOptionActive(initial.fallbackToggleBtn)) {
+          triggerClick(initial.fallbackToggleBtn);
+          return true;
+        }
+        return false;
+      }
 
       let changed = false;
-      if (primaryBtn && !isControlDisabled(primaryBtn) && !isOptionActive(primaryBtn)) {
-        triggerClick(primaryBtn);
+      if (!isControlDisabled(initial.primaryBtn) && !isOptionActive(initial.primaryBtn)) {
+        triggerClick(initial.primaryBtn);
         changed = true;
       }
-      const ruleAllow4090D = singleRule ? Boolean(singleRule.allow4090D) : Boolean(config.allow4090D);
+      const afterPrimary = changed ? findGpuFilterButtons(singleRule) : initial;
       if (
-        /4090$/i.test(targetModel) &&
+        /4090$/i.test(afterPrimary.targetModel) &&
         ruleAllow4090D &&
-        btn4090D &&
-        btn4090D.classList.contains('el-checkbox') &&
-        !isControlDisabled(btn4090D) &&
-        !isOptionActive(btn4090D)
+        afterPrimary.btn4090D &&
+        afterPrimary.btn4090D.classList.contains('el-checkbox') &&
+        !isControlDisabled(afterPrimary.btn4090D) &&
+        !isOptionActive(afterPrimary.btn4090D)
       ) {
-        triggerClick(btn4090D);
+        triggerClick(afterPrimary.btn4090D);
         changed = true;
+      }
+
+      // 重新读取最新 DOM：在多选 checkbox 组中若仍有已满额/非目标旧型号残留勾选（且页面存在 >=2 种具体卡型），取消旧型号勾选
+      const latest = changed ? findGpuFilterButtons(singleRule) : afterPrimary;
+      if (
+        latest.totalModelCount >= 2 &&
+        latest.otherCheckedBoxes.length > 0 &&
+        !(latest.fallbackToggleBtn && isOptionActive(latest.fallbackToggleBtn))
+      ) {
+        latest.otherCheckedBoxes.forEach((cb) => {
+          if (isOptionActive(cb)) {
+            triggerClick(cb);
+            changed = true;
+          }
+        });
       }
       return changed;
     }
@@ -1293,7 +1370,8 @@
 
     // 当只选了 1 个监控大区时，点击已激活的同一个单选按钮不会触发 Vue/Element UI 的 change 请求；
     // 通过借道同组相邻地区瞬切回目标区（无邻区时降级 Toggle GPU 筛选或计费按钮），强制刷新 GPU 类型库存与主机列表
-    async function forceRefreshSingleRegion(onlyTargetTab, bType) {
+    async function forceRefreshSingleRegion(onlyTargetTab, bType, remainingRules) {
+      const activeRules = Array.isArray(remainingRules) && remainingRules.length > 0 ? remainingRules : normalizeGpuTargets(config);
       // 1. 首选：借页面上任意其他未禁用的地区单选按钮瞬切回唯一目标区（兼容两排地区分行布局，同时刷新 GPU 类型栏余量 + 主机列表）
       const allPageRegionBtns = Array.from(
         root.querySelectorAll('.el-radio-button, .el-tabs__item, .region-item')
@@ -1302,10 +1380,7 @@
         if (el.closest && el.closest('table, .el-table')) return false;
         if (el === onlyTargetTab.el || isControlDisabled(el) || isOptionActive(el)) return false;
         const txt = readCleanNodeText(el);
-        return (
-          /(?:西北|北京|重庆|内蒙|广东|佛山|芜湖|上海|南京|专区|企业区|[A-Z]区)/.test(txt) &&
-          !/(?:计费|按量|包日|包周|包月|包年)/.test(txt)
-        );
+        return isRegionOptionNode(el, txt);
       });
       if (allPageRegionBtns.length > 0) {
         triggerClick(allPageRegionBtns[0]);
@@ -1314,23 +1389,23 @@
         const backTab = refreshedOrdered.find((t) => t.name === onlyTargetTab.name) || refreshedOrdered[0];
         triggerClick((backTab && backTab.el) || onlyTargetTab.el);
         await waitLoadingSettled(55, 240);
-        syncGpuModelFilter();
+        syncGpuModelFilter(activeRules);
         return 'REGION_BOUNCE';
       }
 
       // 2. 次选（页面仅 1 个地区按钮时）：切换 GPU 类型筛选（切“全部”或取消复选框后再勾回目标 GPU）
-      const gpuBtns = findGpuFilterButtons();
+      const gpuBtns = findGpuFilterButtons(activeRules[0]);
       if (gpuBtns.primaryBtn && !isControlDisabled(gpuBtns.primaryBtn) && isOptionActive(gpuBtns.primaryBtn)) {
         if (gpuBtns.fallbackToggleBtn && !isOptionActive(gpuBtns.fallbackToggleBtn)) {
           triggerClick(gpuBtns.fallbackToggleBtn);
           await waitLoadingSettled(55, 200);
-          syncGpuModelFilter();
+          syncGpuModelFilter(activeRules);
           return 'GPU_FILTER_TOGGLE';
         }
         if (gpuBtns.primaryBtn.classList.contains('el-checkbox')) {
           triggerClick(gpuBtns.primaryBtn);
           await waitLoadingSettled(55, 200);
-          syncGpuModelFilter();
+          syncGpuModelFilter(activeRules);
           return 'GPU_CHECKBOX_TOGGLE';
         }
       }
@@ -1361,7 +1436,7 @@
       for (let i = 0; i < candidates.length; i++) {
         const sec = candidates[i];
         if (sec.closest && sec.closest('#autodl-sniper-hud')) continue;
-        if (sec.querySelector('table.el-table')) continue;
+        if (sec.querySelector('table, .el-table')) continue;
         const txt = (sec.textContent || '').trim();
         if (txt.indexOf('GPU数量') !== -1 || txt.indexOf('卡数') !== -1) {
           return sec;
@@ -1373,7 +1448,7 @@
         const lb = labels[i];
         if (lb.closest && lb.closest('#autodl-sniper-hud')) continue;
         if (lb.children.length === 0 && /^(?:GPU数量|卡数)[:：]?$/.test((lb.textContent || '').trim())) {
-          if (lb.parentElement && !lb.parentElement.querySelector('table.el-table')) {
+          if (lb.parentElement && !lb.parentElement.querySelector('table, .el-table')) {
             return lb.parentElement;
           }
         }
@@ -1381,10 +1456,19 @@
       return null;
     }
 
-    function selectAndVerifyGpuAmount(amount) {
+    async function selectAndVerifyGpuAmount(amount) {
       const targetStr = String(amount);
       const sec = findGpuAmountSection();
       if (!sec) return false;
+
+      function checkAmountActive() {
+        const refreshedSec = findGpuAmountSection() || sec;
+        const refreshedCtrls = Array.from(refreshedSec.querySelectorAll('.el-radio-button, .el-radio'));
+        return refreshedCtrls.some((c) => {
+          const ct = (c.textContent || '').replace(/\s+/g, '').trim();
+          return (ct === targetStr || ct === targetStr + '卡') && isOptionActive(c) && !isControlDisabled(c);
+        });
+      }
 
       // 仅匹配真正的单选按钮控件（不含裸 span），严防误点分页器或禁用子 span
       const controls = Array.from(sec.querySelectorAll('.el-radio-button, .el-radio'));
@@ -1398,14 +1482,12 @@
           if (!isOptionActive(ctrl)) {
             triggerClick(ctrl);
           }
-          // 回读最新 DOM 校验 2 卡选项确实已激活
-          const refreshedSec = findGpuAmountSection() || sec;
-          const refreshedCtrls = Array.from(refreshedSec.querySelectorAll('.el-radio-button, .el-radio'));
-          const verified = refreshedCtrls.some((c) => {
-            const ct = (c.textContent || '').replace(/\s+/g, '').trim();
-            return (ct === targetStr || ct === targetStr + '卡') && isOptionActive(c) && !isControlDisabled(c);
-          });
-          return verified;
+          if (checkAmountActive()) {
+            return true;
+          }
+          // 等待真实 Vue nextTick 异步渲染 .is-active 类名后再回读校验
+          await sleep(30);
+          return checkAmountActive();
         }
       }
 
@@ -1425,7 +1507,7 @@
       for (let i = 0; i < sections.length; i++) {
         const sec = sections[i];
         if (sec.closest && sec.closest('#autodl-sniper-hud')) continue;
-        if (sec.querySelector('table.el-table')) continue;
+        if (sec.querySelector('table, .el-table')) continue;
         const txt = (sec.textContent || '').trim();
         if (txt.indexOf('基础镜像') !== -1 || txt.indexOf('选择镜像') !== -1 || /(?:^|\s)镜像(?:\s|[:：])/.test(txt)) {
           const inps = Array.from(
@@ -1447,6 +1529,23 @@
       return inps.length > 0 && inps.every((inp) => Boolean((inp.value || '').trim()));
     }
 
+    async function openDropdownOnce(inputEl, scope, getMenusFn, excludedMenus) {
+      if (!inputEl) return [];
+      // 单次点击 input（事件自然冒泡到外层 .el-select 触发 toggleMenu，严禁连点 .el-select + input 导致一开一关抵消！）
+      triggerClick(inputEl);
+      await sleep(60);
+      let fresh = getMenusFn().filter((m) => !excludedMenus || !excludedMenus.has(m));
+      if (fresh.length === 0) {
+        const wrapper = inputEl.closest && inputEl.closest('.el-select, .el-cascader');
+        if (wrapper && wrapper !== inputEl) {
+          triggerClick(wrapper);
+          await sleep(60);
+          fresh = getMenusFn().filter((m) => !excludedMenus || !excludedMenus.has(m));
+        }
+      }
+      return fresh.length > 0 ? fresh : getMenusFn();
+    }
+
     async function ensureBaseImageSelected() {
       if (areImageInputsFilled()) {
         return true;
@@ -1465,79 +1564,106 @@
       }
 
       const imageInputs = findImageSectionInputs();
-      if (imageInputs.length > 0) {
-        const selectTrigger = (imageInputs[0].closest && imageInputs[0].closest('.el-select, .el-cascader')) || imageInputs[0];
-        triggerClick(selectTrigger);
-        if (selectTrigger !== imageInputs[0]) triggerClick(imageInputs[0]);
-        await sleep(80);
+      if (imageInputs.length === 0) {
+        return false;
       }
 
       const searchRoots = root === document || !document ? [root] : [root, document];
+      const usedSelectMenus = new Set();
+
+      // 先单次点击第 1 个镜像输入框展开下拉面板
+      triggerClick(imageInputs[0]);
+      await sleep(65);
+
       for (let r = 0; r < searchRoots.length; r++) {
         const scope = searchRoots[r];
-        const getVisibleMenus = () =>
-          Array.from(scope.querySelectorAll('.el-cascader-menu__list, .el-select-dropdown__list')).filter((m) =>
-            isElVisible(m, scope)
-          );
+        const getCascaderMenus = () =>
+          Array.from(scope.querySelectorAll('.el-cascader-menu__list')).filter((m) => isElVisible(m, scope));
+        const getSelectMenus = () =>
+          Array.from(scope.querySelectorAll('.el-select-dropdown__list')).filter((m) => isElVisible(m, scope));
 
-        const menus = getVisibleMenus();
-        if (menus.length === 0) continue;
-
-        const firstItems = Array.from(menus[0].querySelectorAll('.el-cascader-node, .el-select-dropdown__item')).filter(
-          (n) => !isControlDisabled(n)
-        );
-        const pytorchItem =
-          firstItems.find((n) => /PyTorch/i.test(n.textContent || '')) ||
-          firstItems.find((n) => /Miniconda|Ubuntu/i.test(n.textContent || '')) ||
-          firstItems[0];
-        if (pytorchItem) {
-          triggerClick(pytorchItem);
-          await sleep(50);
-        }
-
-        const refreshedMenus = getVisibleMenus();
-        if (refreshedMenus[1]) {
-          const verItems = Array.from(refreshedMenus[1].querySelectorAll('.el-cascader-node, .el-select-dropdown__item')).filter(
-            (n) => !isControlDisabled(n)
-          );
-          if (verItems[0]) {
-            triggerClick(verItems[0]);
-            await sleep(50);
+        let cascaders = getCascaderMenus();
+        let selects = getSelectMenus();
+        if (cascaders.length === 0 && selects.length === 0 && r === 0) {
+          const wrap0 = imageInputs[0].closest && imageInputs[0].closest('.el-select, .el-cascader');
+          if (wrap0 && wrap0 !== imageInputs[0]) {
+            triggerClick(wrap0);
+            await sleep(65);
+            cascaders = getCascaderMenus();
+            selects = getSelectMenus();
           }
         }
+        if (cascaders.length === 0 && selects.length === 0) continue;
 
-        const refreshedMenus2 = getVisibleMenus();
-        if (refreshedMenus2[2]) {
-          const cudaItems = Array.from(refreshedMenus2[2].querySelectorAll('.el-cascader-node, .el-select-dropdown__item')).filter(
+        // 分支 A：级联菜单 (.el-cascader-menu__list 三列同屏展开)
+        if (cascaders.length > 0) {
+          const firstItems = Array.from(cascaders[0].querySelectorAll('.el-cascader-node, .el-select-dropdown__item')).filter(
             (n) => !isControlDisabled(n)
           );
-          const preferredCuda = cudaItems.find((n) => /12\./.test(n.textContent || '')) || cudaItems[0];
-          if (preferredCuda) {
-            triggerClick(preferredCuda);
-            await sleep(40);
+          const pytorchItem =
+            firstItems.find((n) => /PyTorch/i.test(n.textContent || '')) ||
+            firstItems.find((n) => /Miniconda|Ubuntu/i.test(n.textContent || '')) ||
+            firstItems[0];
+          if (pytorchItem) {
+            triggerClick(pytorchItem);
+            await sleep(50);
+          }
+
+          const cas1 = getCascaderMenus();
+          if (cas1[1]) {
+            const verItems = Array.from(cas1[1].querySelectorAll('.el-cascader-node, .el-select-dropdown__item')).filter(
+              (n) => !isControlDisabled(n)
+            );
+            if (verItems[0]) {
+              triggerClick(verItems[0]);
+              await sleep(50);
+            }
+          }
+
+          const cas2 = getCascaderMenus();
+          if (cas2[2]) {
+            const cudaItems = Array.from(cas2[2].querySelectorAll('.el-cascader-node, .el-select-dropdown__item')).filter(
+              (n) => !isControlDisabled(n)
+            );
+            const preferredCuda = cudaItems.find((n) => /12\./.test(n.textContent || '')) || cudaItems[0];
+            if (preferredCuda) {
+              triggerClick(preferredCuda);
+              await sleep(40);
+            }
+          }
+          break;
+        }
+
+        // 分支 B：真实 AutoDL 3 个独立 <el-select>（框架 / 版本 / CUDA或MUSA），逐个单次点击打开并跳过正在渐隐关闭的旧菜单
+        const menu0 = selects[selects.length - 1];
+        if (menu0) {
+          usedSelectMenus.add(menu0);
+          const items0 = Array.from(menu0.querySelectorAll('.el-select-dropdown__item')).filter((n) => !isControlDisabled(n));
+          const fwItem =
+            items0.find((n) => /PyTorch/i.test(n.textContent || '')) ||
+            items0.find((n) => /Miniconda|Ubuntu/i.test(n.textContent || '')) ||
+            items0[0];
+          if (fwItem) {
+            triggerClick(fwItem);
+            await sleep(60);
           }
         }
 
         const latestInputs = findImageSectionInputs();
-        if (latestInputs.length >= 2) {
-          for (let idx = 1; idx < latestInputs.length; idx++) {
-            if (!(latestInputs[idx].value || '').trim()) {
-              const trig = (latestInputs[idx].closest && latestInputs[idx].closest('.el-select')) || latestInputs[idx];
-              triggerClick(trig);
-              if (trig !== latestInputs[idx]) triggerClick(latestInputs[idx]);
-              await sleep(90);
-              const dropdowns = getVisibleMenus();
-              const lastMenu = dropdowns[dropdowns.length - 1];
-              if (lastMenu) {
-                const optsList = Array.from(lastMenu.querySelectorAll('.el-select-dropdown__item')).filter(
-                  (n) => !isControlDisabled(n)
-                );
-                const preferred =
-                  idx === 2 ? optsList.find((n) => /12\./.test(n.textContent || '')) || optsList[0] : optsList[0];
-                if (preferred) {
-                  triggerClick(preferred);
-                  await sleep(70);
-                }
+        for (let idx = 1; idx < latestInputs.length; idx++) {
+          if (!(latestInputs[idx].value || '').trim()) {
+            const freshMenus = await openDropdownOnce(latestInputs[idx], scope, getSelectMenus, usedSelectMenus);
+            const targetMenu = freshMenus[freshMenus.length - 1];
+            if (targetMenu) {
+              usedSelectMenus.add(targetMenu);
+              const optsList = Array.from(targetMenu.querySelectorAll('.el-select-dropdown__item')).filter(
+                (n) => !isControlDisabled(n)
+              );
+              const preferred =
+                idx === 2 ? optsList.find((n) => /12\./.test(n.textContent || '')) || optsList[0] : optsList[0];
+              if (preferred) {
+                triggerClick(preferred);
+                await sleep(60);
               }
             }
           }
@@ -1554,17 +1680,24 @@
         (el) => !(el.closest && el.closest('#autodl-sniper-hud'))
       );
 
+      function hasKeywordAndValueOrPlaceholder(str) {
+        if (!str || str.length > 220) return false;
+        TOTAL_KEYWORD_RE.lastIndex = 0;
+        if (!TOTAL_KEYWORD_RE.test(str)) return false;
+        const afterKw = extractAfterTotalKeyword(str);
+        // 关键词右侧必须包含金额数字或异步占位符 "--"，跳过独立的纯标签叶子 <span>配置费用：</span>
+        return /(?:￥|¥|RMB|\d|--)/i.test(afterKw);
+      }
+
       let bestText = '';
       for (let i = 0; i < candidates.length; i++) {
         const el = candidates[i];
         const txt = (el.textContent || '').replace(/\s+/g, ' ').trim();
-        TOTAL_KEYWORD_RE.lastIndex = 0;
-        if (!TOTAL_KEYWORD_RE.test(txt) || txt.length > 180) continue;
-        const childHasKeyword = Array.from(el.children || []).some((ch) => {
-          TOTAL_KEYWORD_RE.lastIndex = 0;
-          return TOTAL_KEYWORD_RE.test(ch.textContent || '');
-        });
-        if (!childHasKeyword) {
+        if (!hasKeywordAndValueOrPlaceholder(txt)) continue;
+        const childHasFullPair = Array.from(el.children || []).some((ch) =>
+          hasKeywordAndValueOrPlaceholder((ch.textContent || '').replace(/\s+/g, ' ').trim())
+        );
+        if (!childHasFullPair) {
           bestText = txt;
           break;
         }
@@ -1575,7 +1708,11 @@
         return { hasFooterNode: false, unitMismatch: false, price: null };
       }
       const afterKeyword = extractAfterTotalKeyword(bestText);
-      if (mode.conflictFooterUnit.test(afterKeyword)) {
+      const amtMatch = afterKeyword.match(TOTAL_AMOUNT_RE);
+      const unitCheckSlice = amtMatch
+        ? afterKeyword.slice(0, amtMatch.index + amtMatch[0].length + 14)
+        : afterKeyword.slice(0, 28);
+      if (mode.conflictFooterUnit.test(unitCheckSlice)) {
         return { hasFooterNode: true, unitMismatch: true, price: null };
       }
       const p = parseTotalOrderPrice(bestText, mode.key);
@@ -1603,12 +1740,12 @@
         for (let i = 0; i < errMsgs.length; i++) {
           if (!isElVisible(errMsgs[i], scopes[s])) continue;
           const errTxt = (errMsgs[i].textContent || '').trim();
+          if (!errTxt) continue;
           if (/(?:余额不足|请先充值)/.test(errTxt)) {
             return { status: 'INSUFFICIENT_BALANCE', message: errTxt };
           }
-          if (/(?:请选择镜像|库存不足|已被抢|无可用|失败)/.test(errTxt)) {
-            return { status: 'ORDER_ERROR', message: errTxt };
-          }
+          // 点击创建后弹出的任何可见 .el-message--error（如“空闲GPU数量不足”、“该主机暂不可租”等）均视为后端拒单
+          return { status: 'ORDER_ERROR', message: errTxt };
         }
 
         const boxes = Array.from(scopes[s].querySelectorAll('.el-message-box, .el-dialog'));
@@ -1621,13 +1758,36 @@
           }
           const btns = Array.from(box.querySelectorAll('button, .el-button--primary'));
           const okBtn = btns.find((b) => /^(?:确定|确认|立即创建|确认支付)$/.test((b.textContent || '').replace(/\s+/g, '').trim()));
-          if (okBtn) {
+          if (okBtn && !box.getAttribute('data-sniper-confirmed')) {
+            box.setAttribute('data-sniper-confirmed', '1');
             triggerClick(okBtn);
             return { status: 'CONFIRMED' };
           }
         }
       }
       return { status: 'OK' };
+    }
+
+    async function observePostCreateOutcome(createBtn) {
+      let deadline = Date.now() + 200;
+      const hardMax = Date.now() + 750;
+      while (Date.now() < deadline) {
+        await sleep(35);
+        const check = inspectAndConfirmPostCreate();
+        if (check.status === 'INSUFFICIENT_BALANCE' || check.status === 'ORDER_ERROR') {
+          return check;
+        }
+        if (check.status === 'CONFIRMED') {
+          // 点击了二次确认弹窗发出真实创建请求后，重新开启观察期等待后端响应
+          deadline = Math.min(hardMax, Date.now() + 200);
+          continue;
+        }
+        const btnLoading = Boolean(createBtn && createBtn.classList && createBtn.classList.contains('is-loading'));
+        if ((btnLoading || hasLoadingMask()) && deadline < hardMax) {
+          deadline = Math.min(hardMax, Date.now() + 140);
+        }
+      }
+      return inspectAndConfirmPostCreate();
     }
 
     async function step() {
@@ -1766,11 +1926,13 @@
             'success'
           );
 
-          const radioEl = best.row.querySelector('.el-radio, input[type="radio"]');
-          triggerClick(radioEl || best.row);
+          const rowClickTarget =
+            best.row.querySelector('.el-radio, input[type="radio"], td:first-child [class*="radio"], td:first-child .cell, td:first-child') ||
+            best.row;
+          triggerClick(rowClickTarget);
           await sleep(30);
 
-          if (!selectAndVerifyGpuAmount(matchedRule.requiredGpuCount)) {
+          if (!(await selectAndVerifyGpuAmount(matchedRule.requiredGpuCount))) {
             onLog(
               '🛑 安全中止：未能将 GPU 数量切换为 ' +
                 matchedRule.requiredGpuCount +
@@ -1850,8 +2012,7 @@
             }
 
             triggerClick(createBtn);
-            await sleep(60);
-            const postCheck = inspectAndConfirmPostCreate();
+            const postCheck = await observePostCreateOutcome(createBtn);
 
             if (postCheck.status === 'INSUFFICIENT_BALANCE') {
               if (quotaCoordinator) {
@@ -1877,10 +2038,45 @@
             }
 
             const stillRemaining = quotaCoordinator ? quotaCoordinator.getRemainingRules(allActiveRules) : [];
+            const wasPollingBeforeStop = timer.isRunning();
             if (!quotaCoordinator || stillRemaining.length === 0) {
               timer.stop();
             }
-            setTimeout(inspectAndConfirmPostCreate, 350);
+
+            // 针对极慢网络(>200ms~1000ms)延迟弹出的后端报错补充守护：若页面仍在 /create 且报错则补偿回退配额并停铃
+            let lateRolledBack = false;
+            const guardLateFailure = () => {
+              if (lateRolledBack) return;
+              if (typeof window !== 'undefined' && window.location && /^\/console\/instance/.test(window.location.pathname || '')) {
+                return;
+              }
+              const lateCheck = inspectAndConfirmPostCreate();
+              if (lateCheck.status === 'INSUFFICIENT_BALANCE' || lateCheck.status === 'ORDER_ERROR') {
+                lateRolledBack = true;
+                if (quotaCoordinator) {
+                  quotaCoordinator.rollbackClaim(matchedRule.gpuModel, claimedOrderId);
+                  if (lateCheck.status === 'INSUFFICIENT_BALANCE') {
+                    quotaCoordinator.broadcastInsufficientBalance(lateCheck.message);
+                  }
+                } else {
+                  breaker.reset();
+                }
+                onOrderRollback(lateCheck);
+                if (lateCheck.status === 'INSUFFICIENT_BALANCE') {
+                  timer.stop();
+                  onLog('🛑 延迟响应：账户余额不足，已回退配额并停止响铃！', 'error');
+                  emitState('ABORTED_INSUFFICIENT_BALANCE');
+                } else {
+                  onLog('⚠️ 延迟响应提交被拒（' + (lateCheck.message || '库存变动') + '），已补偿回退配额！', 'warn');
+                  if (wasPollingBeforeStop && !timer.isRunning()) {
+                    timer.start(() => state.nextDelayMs);
+                  }
+                  emitState('ORDER_REJECTED_RETRY');
+                }
+              }
+            };
+            setTimeout(guardLateFailure, 450);
+            setTimeout(guardLateFailure, 1000);
 
             onLog(
               '🎉 已下单开机占卡！【' +
@@ -1910,7 +2106,7 @@
 
         if (orderedTabs.length === 1) {
           const singleTab = orderedTabs[0];
-          await forceRefreshSingleRegion(singleTab, bType);
+          await forceRefreshSingleRegion(singleTab, bType, remainingRules);
           state.currentRegion = singleTab.name;
           onLog('[' + state.pollCount + '] 【' + singleTab.name + '】无达标 (' + waitingSummary + ') -> 已强制刷新当前区库存与 GPU 类型', 'info');
           emitState('ROTATED_REGION');
@@ -1956,6 +2152,9 @@
           const rem = quotaCoordinator.getRemainingRules(activeRules);
           if (activeRules.length > 0 && rem.length === 0) {
             const wasRunning = timer.isRunning();
+            if (wasRunning) {
+              stoppedByPeerClaim = true;
+            }
             timer.stop();
             if (wasRunning) {
               const peerInfo =
@@ -1965,6 +2164,11 @@
               onLog('🛑 ' + peerInfo + '已完成目标显卡抢购，本窗口所有任务均已达标，自动急停！', 'success');
             }
             emitState('STOPPED_BY_PEER');
+          } else if (stoppedByPeerClaim && !timer.isRunning() && rem.length > 0) {
+            stoppedByPeerClaim = false;
+            timer.start(() => state.nextDelayMs);
+            onLog('🔄 检测到未满额目标恢复（其他窗口回退或配额更新），本窗口自动恢复轮询！', 'info');
+            emitState('RUNNING');
           } else if (msg.type === 'QUOTA_CLAIMED' && timer.isRunning()) {
             onLog(
               '✅ 其他窗口已抢到 1 台【' +
@@ -1977,18 +2181,32 @@
             emitState('PEER_PARTIAL_CLAIM');
           }
         } else if (msg.type === 'INSUFFICIENT_BALANCE_PAUSE') {
+          stoppedByPeerClaim = false;
           if (timer.isRunning()) {
             timer.stop();
             onLog('🛑 其他窗口下单检测到账户余额不足，本窗口已同步暂停，请充值后再启动！', 'error');
             emitState('ABORTED_INSUFFICIENT_BALANCE');
           }
-        } else if (msg.type === 'QUOTA_RESET' || msg.type === 'QUOTA_ROLLBACK') {
+        } else if (msg.type === 'QUOTA_ROLLBACK') {
+          const activeRules = normalizeGpuTargets(config).filter((r) => r.enabled !== false);
+          const rem = quotaCoordinator.getRemainingRules(activeRules);
+          if (stoppedByPeerClaim && !timer.isRunning() && rem.length > 0) {
+            stoppedByPeerClaim = false;
+            timer.start(() => state.nextDelayMs);
+            onLog('🔄 其他窗口预占提交未成交并回退了配额，本窗口自动恢复轮询抢卡！', 'info');
+            emitState('RUNNING');
+          } else {
+            emitState('IDLE');
+          }
+        } else if (msg.type === 'QUOTA_RESET') {
+          stoppedByPeerClaim = false;
           emitState('IDLE');
         }
       });
     }
 
     function start() {
+      stoppedByPeerClaim = false;
       if (isEngineFullyLocked()) {
         onLog('🔒 当前所有目标显卡均已抢满配额（防重锁生效），如需继续抢请先重置对应显卡配额！', 'warn');
         emitState('LOCKED');
@@ -2025,6 +2243,7 @@
     }
 
     function stop() {
+      stoppedByPeerClaim = false;
       timer.stop();
       onLog('⏸ 已暂停挂机轮询', 'info');
       emitState('PAUSED');
@@ -2243,8 +2462,9 @@
       const nodes = Array.from(engineRoot.querySelectorAll('.region-section .el-radio-button, .region-item, .el-radio-button, .el-tabs__item'));
       nodes.forEach((el) => {
         if (el.closest && el.closest('#autodl-sniper-hud')) return;
+        if (el.closest && el.closest('table, .el-table')) return;
         const txt = (el.textContent || '').replace(/\s+/g, ' ').trim();
-        if (/(?:西北|北京|重庆|内蒙|广东|佛山|芜湖|上海|南京|专区|企业区|[A-Z]区)/.test(txt) && !/(?:计费|按量|包日|包周|包月|包年)/.test(txt)) {
+        if (isRegionOptionNode(el, txt)) {
           addRegion(txt);
         }
       });
@@ -2275,13 +2495,13 @@
       const rows = Array.from(engineRoot.querySelectorAll('.gpu-filter-section, .el-form-item, .form-row'));
       rows.forEach((row) => {
         if (row.closest && row.closest('#autodl-sniper-hud')) return;
-        if (row.querySelector('table.el-table')) return;
+        if (row.querySelector('table, .el-table')) return;
         const rowTxt = (row.textContent || '').trim();
         if (!/(?:GPU\s*类型|GPU\s*型号|显卡型号|显卡类型)/i.test(rowTxt) && !row.classList.contains('gpu-filter-section')) {
           return;
         }
         const opts = Array.from(row.querySelectorAll('.el-checkbox, .el-radio-button, .gpu-filter-btn'));
-        opts.forEach((el) => addGpu(el.textContent || ''));
+        opts.forEach((el) => addGpu(extractSpacedText(el)));
       });
     }
     return list;
@@ -2330,7 +2550,8 @@
       'position:fixed;top:14px;right:14px;width:366px;max-height:calc(100vh - 28px);z-index:2147483640;background:#111827;color:#f9fafb;border-radius:12px;box-shadow:0 14px 32px rgba(0,0,0,0.45);font-family:system-ui,-apple-system,"Microsoft YaHei",sans-serif;font-size:12px;border:1px solid #374151;display:flex;flex-direction:column;overflow:hidden;';
 
     const billingOrder = ['payg', 'daily', 'weekly', 'monthly', 'yearly'];
-    const gpuCountOptions = [1, 2, 3, 4, 8];
+    const quickGpuCountButtons = [1, 2, 3, 4, 8];
+    const allGpuCountSelectOptions = [1, 2, 3, 4, 5, 6, 7, 8, 10, 12];
 
     hud.innerHTML =
       '<style>' +
@@ -2543,10 +2764,15 @@
           const isCustom = Boolean(rule._isCustom) || (!matchedPreset && String(rule.gpuModel || '').trim() !== '');
           const selectVal = isCustom ? '__custom__' : matchedPreset || allGpuModels[0] || 'RTX 4090';
           const customVal = isCustom ? String(rule.gpuModel || '') : '';
-          const countOpts = gpuCountOptions.slice();
-          if (countOpts.indexOf(rule.requiredGpuCount) === -1) {
-            countOpts.push(rule.requiredGpuCount);
-            countOpts.sort((a, b) => a - b);
+          const quickOpts = quickGpuCountButtons.slice();
+          if (quickOpts.indexOf(rule.requiredGpuCount) === -1) {
+            quickOpts.push(rule.requiredGpuCount);
+            quickOpts.sort((a, b) => a - b);
+          }
+          const selectCountOpts = allGpuCountSelectOptions.slice();
+          if (selectCountOpts.indexOf(rule.requiredGpuCount) === -1) {
+            selectCountOpts.push(rule.requiredGpuCount);
+            selectCountOpts.sort((a, b) => a - b);
           }
           const claimed = quotaCoordinator ? quotaCoordinator.getClaimedCount(rule.gpuModel) : breaker.isLocked() ? 1 : 0;
           const targetOrd = Math.max(1, Number(rule.targetOrderCount) || 1);
@@ -2595,7 +2821,7 @@
             ';width:100%;box-sizing:border-box;padding:4px 7px;border-radius:5px;border:1px solid #60a5fa;background:#1f2937;color:#fff;font-size:12px;margin-bottom:5px" />' +
             (idx === 0
               ? '<div style="display:flex;gap:4px;margin-bottom:5px">' +
-                countOpts
+                quickOpts
                   .map(
                     (n) =>
                       '<button type="button" class="as-seg-btn ' +
@@ -2613,7 +2839,7 @@
               '<div style="flex:0.9">' +
                 '<label style="display:block;color:#9ca3af;font-size:10px;margin-bottom:2px">同机张数</label>' +
                 '<select data-rule-field="requiredGpuCount" style="width:100%;padding:4px 4px;border-radius:5px;border:1px solid #4b5563;background:#1f2937;color:#fff;font-size:11px">' +
-                  countOpts
+                  selectCountOpts
                     .map((n) => '<option value="' + n + '" ' + (rule.requiredGpuCount === n ? 'selected' : '') + '>' + n + '张/台</option>')
                     .join('') +
                 '</select>' +
@@ -2847,6 +3073,12 @@
         }
       });
       hiddenRegionsInput.value = orderedSelected.join(', ');
+      if (tabStore && orderedSelected.length > 0) {
+        try {
+          tabStore.setItem(STORAGE_TAB_REGIONS_KEY, JSON.stringify(orderedSelected));
+        } catch (_) {}
+      }
+      config = Object.assign({}, config, { targetRegions: orderedSelected });
     }
 
     function syncLiveIfRunning() {
@@ -2975,6 +3207,10 @@
           '）已直接开机占卡！';
         notifier.startAlarm(summary, config.webhookUrl, customTitle);
       },
+      onOrderRollback: () => {
+        notifier.stopAlarm();
+        refreshQuotaBadgesOnly();
+      },
       onStateChange: (st) => {
         refreshDiscoveredOptions();
         refreshQuotaBadgesOnly();
@@ -3014,17 +3250,34 @@
     if (quotaCoordinator) {
       unsubHudQuota = quotaCoordinator.subscribe((msg) => {
         refreshQuotaBadgesOnly();
-        if (msg && msg.type === 'SHARED_CONFIG_UPDATED' && !msg.isLocal && !engine.getState().running) {
+        if (msg && msg.type === 'SHARED_CONFIG_UPDATED' && !msg.isLocal) {
           const latest = loadSavedConfig(cfgStore, tabStore);
           rulesState = normalizeGpuTargets(latest);
           activeBilling = latest.billingType || activeBilling;
           hud.querySelectorAll('[data-billing-opt]').forEach((b) => {
             b.classList.toggle('is-selected', b.getAttribute('data-billing-opt') === activeBilling);
           });
+          const minInp = hud.querySelector('[data-field="minSec"]');
+          const maxInp = hud.querySelector('[data-field="maxSec"]');
+          const whInp = hud.querySelector('[data-field="webhookUrl"]');
+          if (minInp && latest.minIntervalMs) minInp.value = (latest.minIntervalMs / 1000).toFixed(1);
+          if (maxInp && latest.maxIntervalMs) maxInp.value = (latest.maxIntervalMs / 1000).toFixed(1);
+          if (whInp && latest.webhookUrl !== undefined) whInp.value = latest.webhookUrl;
           renderRulesCards();
           refreshBudgetSummary();
-          config = Object.assign({}, latest, { targetRegions: Array.from(selectedRegions) });
+          const localRegs = Array.from(selectedRegions);
+          config = Object.assign({}, latest, {
+            targetRegions: localRegs.length > 0 ? localRegs : latest.targetRegions
+          });
           engine.updateConfig(config);
+          if (engine.getState().running) {
+            if (engine.getState().locked) {
+              engine.stop();
+              appendLog('🛑 其他窗口更新共享配置后，本窗口目标均已满额，自动暂停！', 'info');
+            } else {
+              appendLog('🔄 已同步其他窗口修改的最新显卡目标与计费配置（保留本窗监控大区）', 'info');
+            }
+          }
         }
       });
     }
@@ -3040,6 +3293,7 @@
 
       const cards = Array.from(rulesContainerEl.querySelectorAll('[data-rule-row]'));
       const collectedRules = [];
+      const seenGpuKeys = new Set();
       for (let i = 0; i < cards.length; i++) {
         const card = cards[i];
         const prevRule = rulesState[i] || {};
@@ -3059,6 +3313,15 @@
           }
           chosenGpu = rawCustom;
         }
+
+        const quotaKey = normalizeGpuQuotaKey(chosenGpu);
+        if (seenGpuKeys.has(quotaKey)) {
+          return {
+            valid: false,
+            error: '⚠️ 存在重复的显卡目标【' + chosenGpu + '】，请合并为一条规则并调大“需抢台数”！'
+          };
+        }
+        seenGpuKeys.add(quotaKey);
 
         const priceVal = parseFloat(prInp ? prInp.value : '');
         if (!Number.isFinite(priceVal) || priceVal <= 0) {
