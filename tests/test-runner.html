@@ -1,0 +1,196 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <title>AutoDL 双卡 RTX 4090 抢卡脚本 — 自动化测试与脱机仿真靶场</title>
+  <style>
+    body { font-family: system-ui, -apple-system, "Microsoft YaHei", sans-serif; margin: 20px; background: #f5f7fa; color: #1f2937; }
+    .card { background: #fff; border-radius: 8px; padding: 16px 20px; margin-bottom: 16px; box-shadow: 0 1px 3px rgba(0,0,0,0.08); }
+    #test-summary[data-status="pass"] { border-left: 5px solid #10b981; background: #ecfdf5; padding: 12px; font-weight: 600; }
+    #test-summary[data-status="fail"] { border-left: 5px solid #ef4444; background: #fef2f2; padding: 12px; font-weight: 600; }
+    ul#test-results { list-style: none; padding-left: 0; font-family: Consolas, monospace; font-size: 13px; }
+    ul#test-results li.pass { color: #059669; margin: 4px 0; }
+    ul#test-results li.fail { color: #dc2626; margin: 4px 0; font-weight: bold; }
+    table.el-table { width: 100%; border-collapse: collapse; margin-top: 10px; font-size: 13px; }
+    table.el-table th, table.el-table td { border: 1px solid #e5e7eb; padding: 8px 10px; text-align: left; }
+    .el-radio-button, .region-tab, .gpu-filter-item, .gpu-count-btn { display: inline-block; padding: 5px 12px; border: 1px solid #d1d5db; margin-right: 6px; border-radius: 4px; cursor: pointer; user-select: none; }
+    .is-active { background: #2563eb; color: #fff; border-color: #2563eb; }
+    .is-disabled { opacity: 0.45; cursor: not-allowed; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h2 style="margin-top:0">AutoDL 同机双卡 RTX 4090 包日抢卡脚本 — 测试运行器</h2>
+    <div id="test-summary" data-status="running">正在运行测试...</div>
+    <ul id="test-results"></ul>
+  </div>
+
+  <div id="test-sandbox" style="display:none"></div>
+
+  <script>
+    window.__AUTODL_SNIPER_TEST_MODE__ = true;
+  </script>
+  <script src="../autodl-4090-sniper.user.js"></script>
+  <script>
+    (async function runSuite() {
+      const resultsEl = document.getElementById('test-results');
+      const summaryEl = document.getElementById('test-summary');
+      const sandbox = document.getElementById('test-sandbox');
+      let passed = 0;
+      let failed = 0;
+
+      function assert(cond, msg) {
+        if (!cond) throw new Error(msg || 'Assertion failed');
+      }
+      function assertEqual(actual, expected, msg) {
+        if (actual !== expected) {
+          throw new Error((msg ? msg + ': ' : '') + 'expected ' + JSON.stringify(expected) + ', got ' + JSON.stringify(actual));
+        }
+      }
+
+      async function test(name, fn) {
+        sandbox.innerHTML = '';
+        try {
+          await fn();
+          passed++;
+          const li = document.createElement('li');
+          li.className = 'pass';
+          li.textContent = 'PASS ' + name;
+          resultsEl.appendChild(li);
+        } catch (err) {
+          failed++;
+          const li = document.createElement('li');
+          li.className = 'fail';
+          li.textContent = 'FAIL ' + name + ' -> ' + (err && err.message ? err.message : String(err));
+          resultsEl.appendChild(li);
+        }
+      }
+
+      function makeRowHtml(opts) {
+        const disabledCls = opts.disabled ? 'is-disabled' : '';
+        const disabledAttr = opts.disabled ? 'disabled' : '';
+        return '<table class="el-table"><tbody>' +
+          '<tr class="el-table__row ' + disabledCls + '">' +
+            '<td><label class="el-radio ' + disabledCls + '"><input type="radio" name="host" ' + disabledAttr + ' /><span>' + (opts.hostName || '218机') + '</span></label></td>' +
+            '<td>' + opts.gpuName + '</td>' +
+            '<td>' + opts.idleText + '</td>' +
+            '<td>16核 / 120GB</td>' +
+            '<td class="price-col">' + opts.priceText + '</td>' +
+            '<td>' + (opts.deadlineText || '可租用至 2027-03-01') + '</td>' +
+          '</tr></tbody></table>';
+      }
+
+      const api = window.__AUTODL_SNIPER__;
+
+      await test('test_target_regions_default_and_matching', () => {
+        assert(api, 'window.__AUTODL_SNIPER__ 未定义');
+        assertEqual(JSON.stringify(api.DEFAULT_CONFIG.targetRegions), JSON.stringify(['西北B区', '北京B区', '重庆A区', '内蒙B区']), '默认四区列表');
+        const targets = api.DEFAULT_CONFIG.targetRegions;
+        assertEqual(api.matchTargetRegion('西北B区', targets), '西北B区');
+        assertEqual(api.matchTargetRegion('  北京B区 (空闲2) ', targets), '北京B区');
+        assertEqual(api.matchTargetRegion('重庆A区', targets), '重庆A区');
+        assertEqual(api.matchTargetRegion('内蒙B区', targets), '内蒙B区');
+        assertEqual(api.matchTargetRegion('西北企业区', targets), null, '不可误匹配西北企业区');
+        assertEqual(api.matchTargetRegion('北京A区', targets), null, '不可误匹配北京A区');
+        assertEqual(api.matchTargetRegion('内蒙A区', targets), null, '不可误匹配内蒙A区');
+      });
+
+      await test('test_rejects_hourly_weekly_monthly_prices', () => {
+        assert(api && api.parseDailyPrice, 'parseDailyPrice 未定义');
+        assertEqual(api.parseDailyPrice('￥2.48/时'), null, '按量小时价必须拒绝');
+        assertEqual(api.parseDailyPrice('2.50 元 / 小时'), null, '小时价必须拒绝');
+        assertEqual(api.parseDailyPrice('￥320.00/周'), null, '包周价必须拒绝');
+        assertEqual(api.parseDailyPrice('￥1280/月'), null, '包月价必须拒绝');
+        assertEqual(api.parseDailyPrice('￥48.50'), null, '无单位价格必须拒绝');
+        assertEqual(api.parseDailyPrice('￥48.50 / 日'), 48.5, '标准包日价');
+        assertEqual(api.parseDailyPrice('会员价 ￥50.00/天'), 50, '包天临界值50');
+      });
+
+      await test('test_gpu_model_excludes_4090D_by_default', () => {
+        assert(api && api.matchGpuModel, 'matchGpuModel 未定义');
+        assertEqual(api.matchGpuModel('RTX 4090', { allow4090D: false }), true);
+        assertEqual(api.matchGpuModel('RTX 4090 (24GB)', { allow4090D: false }), true);
+        assertEqual(api.matchGpuModel('RTX 4090D', { allow4090D: false }), false, '排除 4090D');
+        assertEqual(api.matchGpuModel('RTX 4090 D 24GB', { allow4090D: false }), false, '排除带空格 4090 D');
+        assertEqual(api.matchGpuModel('RTX 3090', { allow4090D: false }), false);
+        assertEqual(api.matchGpuModel('RTX 4090D', { allow4090D: true }), true, '开启兼容后允许 4090D');
+      });
+
+      await test('test_parse_idle_gpu_count', () => {
+        assert(api && api.parseIdleGpuCount, 'parseIdleGpuCount 未定义');
+        const r1 = api.parseIdleGpuCount('2 / 8');
+        assert(r1 && r1.idle === 2 && r1.total === 8, '解析 2 / 8');
+        const r2 = api.parseIdleGpuCount('空闲: 0/10');
+        assert(r2 && r2.idle === 0 && r2.total === 10, '解析 0/10');
+      });
+
+      await test('test_evaluate_host_row_guards', () => {
+        assert(api && api.evaluateHostRow, 'evaluateHostRow 未定义');
+        const cfg = Object.assign({}, api.DEFAULT_CONFIG, { requiredGpuCount: 2, maxDailyUnitPrice: 50, allow4090D: false });
+
+        // (a) 非包日激活态 -> 拒绝
+        sandbox.innerHTML = makeRowHtml({ gpuName: 'RTX 4090', idleText: '3 / 8', priceText: '￥48.00/日' });
+        assertEqual(api.evaluateHostRow(sandbox.querySelector('tr'), cfg, false).matched, false, '非包日模式必须拒绝');
+
+        // (b) 空闲不足 2 卡 -> 拒绝
+        sandbox.innerHTML = makeRowHtml({ gpuName: 'RTX 4090', idleText: '1 / 8', priceText: '￥45.00/日' });
+        assertEqual(api.evaluateHostRow(sandbox.querySelector('tr'), cfg, true).matched, false, '单卡空闲必须拒绝');
+
+        // (c) 包日单价超过 50 元 -> 拒绝
+        sandbox.innerHTML = makeRowHtml({ gpuName: 'RTX 4090', idleText: '2 / 8', priceText: '￥50.50/日' });
+        assertEqual(api.evaluateHostRow(sandbox.querySelector('tr'), cfg, true).matched, false, '超50元必须拒绝');
+
+        // (d) 宿主机剩余可租期不足被禁用 -> 拒绝
+        sandbox.innerHTML = makeRowHtml({ gpuName: 'RTX 4090', idleText: '4 / 8', priceText: '￥46.00/日', disabled: true });
+        assertEqual(api.evaluateHostRow(sandbox.querySelector('tr'), cfg, true).matched, false, '禁用行必须拒绝');
+
+        // (e) RTX 4090D 默认拒绝
+        sandbox.innerHTML = makeRowHtml({ gpuName: 'RTX 4090D', idleText: '2 / 8', priceText: '￥42.00/日' });
+        assertEqual(api.evaluateHostRow(sandbox.querySelector('tr'), cfg, true).matched, false, '默认拒绝 4090D');
+
+        // (f) 完全符合条件 -> 通过
+        sandbox.innerHTML = makeRowHtml({ hostName: '重庆218机', gpuName: 'RTX 4090 (24GB)', idleText: '2 / 8', priceText: '￥48.80/日' });
+        const ok = api.evaluateHostRow(sandbox.querySelector('tr'), cfg, true);
+        assertEqual(ok.matched, true, '符合同机2卡<=50元包日应匹配');
+        assertEqual(ok.idle, 2);
+        assertEqual(ok.dailyPrice, 48.8);
+      });
+
+      await test('test_circuit_breaker_prevents_double_order', () => {
+        assert(api && api.createCircuitBreaker, 'createCircuitBreaker 未定义');
+        const memStore = (function() {
+          const m = {};
+          return {
+            getItem: (k) => (k in m ? m[k] : null),
+            setItem: (k, v) => { m[k] = String(v); },
+            removeItem: (k) => { delete m[k]; }
+          };
+        })();
+        const b1 = api.createCircuitBreaker(memStore);
+        assertEqual(b1.isLocked(), false);
+        assertEqual(b1.tryAcquire({ hostName: '218机', dailyPrice: 48 }), true, '首次获取锁成功');
+        assertEqual(b1.isLocked(), true);
+        assertEqual(b1.tryAcquire({ hostName: '219机', dailyPrice: 47 }), false, '重复下单必须拦截');
+
+        const b2 = api.createCircuitBreaker(memStore);
+        assertEqual(b2.isLocked(), true, '跨刷新后锁依然生效');
+        assertEqual(b2.getRecord().hostName, '218机');
+        b2.reset();
+        assertEqual(b1.isLocked(), false, '重置后解除锁定');
+      });
+
+      summaryEl.dataset.status = failed === 0 ? 'pass' : 'fail';
+      summaryEl.textContent = (failed === 0 ? 'ALL PASS' : 'FAILED') + ' | Passed: ' + passed + ', Failed: ' + failed;
+
+      if (location.search.indexOf('report=1') !== -1) {
+        const lines = Array.from(resultsEl.querySelectorAll('li')).map((li) => li.textContent);
+        fetch('/__report__', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ status: summaryEl.dataset.status, passed, failed, summary: summaryEl.textContent, lines })
+        }).catch(() => {});
+      }
+    })();
+  </script>
+</body>
+</html>
