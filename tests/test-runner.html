@@ -74,9 +74,11 @@
         const rows = hostsByRegion[state.region] || [];
         const rowsHtml = rows.length > 0 ? rows.map((h, idx) => {
           const isSel = state.selectedHost && state.selectedHost.hostName === h.hostName;
-          const unitPriceText = state.billing === '包日'
-            ? ('￥' + h.dailyPrice.toFixed(2) + '/日')
-            : ('￥' + (h.hourlyPrice || 2.48).toFixed(2) + '/时');
+          let unitPriceText = '￥' + (h.hourlyPrice || 2.48).toFixed(2) + '/时';
+          if (state.billing === '包日') unitPriceText = '￥' + (h.dailyPrice || 48).toFixed(2) + '/日';
+          else if (state.billing === '包周') unitPriceText = '￥' + (h.weeklyPrice || 310).toFixed(2) + '/周';
+          else if (state.billing === '包月') unitPriceText = '￥' + (h.monthlyPrice || 1280).toFixed(2) + '/月';
+          else if (state.billing === '包年') unitPriceText = '￥' + (h.yearlyPrice || 13800).toFixed(2) + '/年';
           const disabledCls = h.disabled ? 'is-disabled' : '';
           return '<tr class="el-table__row ' + disabledCls + ' ' + (isSel ? 'current-row' : '') + '" data-idx="' + idx + '">' +
             '<td><label class="el-radio ' + disabledCls + ' ' + (isSel ? 'is-checked' : '') + '"><input type="radio" name="mock-host" ' + (h.disabled ? 'disabled' : '') + ' ' + (isSel ? 'checked' : '') + ' /><span>' + h.hostName + '</span></label></td>' +
@@ -88,18 +90,35 @@
           '</tr>';
         }).join('') : '<tr><td colspan="6" style="color:#9ca3af;text-align:center">当前大区暂无空闲达标主机</td></tr>';
 
+        function getHostActiveUnitPrice(h) {
+          if (!h) return 0;
+          if (state.billing === '包日') return h.dailyPrice || 48;
+          if (state.billing === '包周') return h.weeklyPrice || 310;
+          if (state.billing === '包月') return h.monthlyPrice || 1280;
+          if (state.billing === '包年') return h.yearlyPrice || 13800;
+          return h.hourlyPrice || 2.48;
+        }
+        function getBillingUnitSuffix(b) {
+          if (b === '包日') return ' / 日';
+          if (b === '包周') return ' / 周';
+          if (b === '包月') return ' / 月';
+          if (b === '包年') return ' / 年';
+          return ' / 时';
+        }
+
         const computedTotal = state.overrideTotalPrice !== null
           ? state.overrideTotalPrice
-          : (state.selectedHost
-              ? (state.billing === '包日' ? state.selectedHost.dailyPrice * state.gpuCount : (state.selectedHost.hourlyPrice || 2.48) * state.gpuCount)
-              : 0);
+          : (state.selectedHost ? getHostActiveUnitPrice(state.selectedHost) * state.gpuCount : 0);
+
+        const billingOptions = opts.billingOptions || ['按量计费', '包日', '包周', '包月'];
+        const gpuFilterOptions = opts.gpuFilterOptions || ['全部', 'RTX 4090', 'RTX 4090D', 'RTX 3090', 'A100'];
 
         container.innerHTML =
           '<div class="mock-autodl-create">' +
             (state.loading ? '<div class="el-loading-mask" style="display:block">加载中...</div>' : '') +
             (state.rateLimitMsg ? '<div class="el-message el-message--warning">' + state.rateLimitMsg + '</div>' : '') +
             '<div class="form-row billing-section"><span class="label">计费方式</span>' +
-              ['按量计费', '包日', '包周', '包月'].map((b) =>
+              billingOptions.map((b) =>
                 '<label class="el-radio-button ' + (state.billing === b ? 'is-active' : '') + '" data-billing="' + b + '"><input type="radio" class="el-radio-button__orig-radio" value="' + b + '" ' + (state.billing === b ? 'checked' : '') + ' /><span class="el-radio-button__inner">' + b + '</span></label>'
               ).join('') +
             '</div>' +
@@ -109,13 +128,13 @@
               ).join('') +
             '</div>' +
             '<div class="form-row gpu-filter-section"><span class="label">GPU类型</span>' +
-              ['全部', 'RTX 4090', 'RTX 4090D', 'RTX 3090'].map((g) =>
+              gpuFilterOptions.map((g) =>
                 '<label class="el-checkbox gpu-filter-btn ' + (state.gpuFilter === g ? 'is-checked is-active' : '') + '" data-gpu="' + g + '"><span class="el-checkbox__label">' + g + '</span></label>'
               ).join('') +
             '</div>' +
             '<table class="el-table"><thead><tr><th>主机</th><th>显卡型号</th><th>空闲 / 总量</th><th>CPU / 内存</th><th>单卡价格</th><th>可租用至</th></tr></thead><tbody>' + rowsHtml + '</tbody></table>' +
             '<div class="form-row gpu-amount-section"><span class="label">GPU数量</span>' +
-              [1, 2, 4, 8].map((n) =>
+              [1, 2, 3, 4, 8].map((n) =>
                 '<label class="el-radio-button gpu-num-opt ' + (state.gpuCount === n ? 'is-active' : '') + '" data-num="' + n + '"><span class="el-radio-button__inner">' + n + '</span></label>'
               ).join('') +
             '</div>' +
@@ -129,7 +148,7 @@
               '</div>' +
             '</div>' +
             '<div class="order-footer">' +
-              '<span class="order-total">费用合计：<strong class="price-val" style="color:#dc2626">￥' + computedTotal.toFixed(2) + (state.billing === '包日' ? ' / 日' : ' / 时') + '</strong></span>' +
+              '<span class="order-total">费用合计：<strong class="price-val" style="color:#dc2626">￥' + computedTotal.toFixed(2) + getBillingUnitSuffix(state.billing) + '</strong></span>' +
               '<button type="button" class="el-button el-button--primary create-btn"><span>立即创建</span></button>' +
             '</div>' +
             (opts.requireConfirmDialog && state.showDialog
@@ -229,7 +248,7 @@
     (async function runSuite() {
       const resultsEl = document.getElementById('test-results');
       const summaryEl = document.getElementById('test-summary');
-      const sandbox = document.getElementById('test-sandbox');
+      let sandbox = document.getElementById('test-sandbox');
       let passed = 0;
       let failed = 0;
 
@@ -243,7 +262,11 @@
       }
 
       async function test(name, fn) {
-        sandbox.innerHTML = '';
+        const fresh = document.createElement('div');
+        fresh.id = 'test-sandbox';
+        fresh.style.display = 'none';
+        sandbox.parentNode.replaceChild(fresh, sandbox);
+        sandbox = fresh;
         try {
           await fn();
           passed++;
@@ -816,6 +839,119 @@
         // 并发调两次 step()，第二次必须被 inFlight 锁拦截返回 STEP_IN_FLIGHT
         const [p1, p2] = await Promise.all([engine.step(), engine.step()]);
         assert(p1 === 'STEP_IN_FLIGHT' || p2 === 'STEP_IN_FLIGHT', '并发重入 step() 必须被互斥锁拦截');
+      });
+
+      // === Configurable Multi-Billing & Multi-GPU Tests (Plan 2 - Task 1) ===
+      await test('test_parse_price_by_all_billing_modes', () => {
+        assert(api && api.parsePriceByBilling && api.BILLING_MODES, 'parsePriceByBilling 或 BILLING_MODES 未定义');
+        assertEqual(api.parsePriceByBilling('￥2.48/时', 'payg'), 2.48);
+        assertEqual(api.parsePriceByBilling('2.60 元 / 小时', 'payg'), 2.6);
+        assertEqual(api.parsePriceByBilling('￥48.00/日', 'payg'), null, '按量模式必须拒绝包日价');
+
+        assertEqual(api.parsePriceByBilling('￥48.50/日', 'daily'), 48.5);
+        assertEqual(api.parsePriceByBilling('￥2.48/时', 'daily'), null, '包日模式必须拒绝按量价');
+
+        assertEqual(api.parsePriceByBilling('￥315.00 / 周', 'weekly'), 315);
+        assertEqual(api.parsePriceByBilling('￥48.00/日', 'weekly'), null);
+
+        assertEqual(api.parsePriceByBilling('￥1280.00/月', 'monthly'), 1280);
+        assertEqual(api.parsePriceByBilling('￥48.00/日', 'monthly'), null);
+
+        assertEqual(api.parsePriceByBilling('￥13800/年', 'yearly'), 13800);
+        assertEqual(api.parsePriceByBilling('￥1280/月', 'yearly'), null, '包年模式必须拒绝包月价');
+      });
+
+      await test('test_generic_gpu_model_matching_boundaries', () => {
+        assertEqual(api.matchGpuModel('RTX 4090D (24GB)', { gpuModel: 'RTX 4090D' }), true);
+        assertEqual(api.matchGpuModel('RTX 4090 (24GB)', { gpuModel: 'RTX 4090D' }), false, '选 4090D 时不可误匹配 4090');
+        assertEqual(api.matchGpuModel('RTX 3080 (10GB)', { gpuModel: 'RTX 3080' }), true);
+        assertEqual(api.matchGpuModel('RTX 3080 Ti (12GB)', { gpuModel: 'RTX 3080' }), false, '选 3080 时不可误匹配 3080 Ti');
+        assertEqual(api.matchGpuModel('RTX 3080 Ti (12GB)', { gpuModel: 'RTX 3080 Ti' }), true);
+        assertEqual(api.matchGpuModel('A100-PCIE-80GB', { gpuModel: 'A100' }), true);
+        assertEqual(api.matchGpuModel('RTX A1000', { gpuModel: 'A100' }), false, '选 A100 不可误匹配 A1000');
+        assertEqual(api.matchGpuModel('RTX 5090 (32GB)', { gpuModel: 'RTX 5090' }), true);
+      });
+
+      await test('test_engine_orders_payg_and_monthly_and_rejects_unsupported_yearly', async () => {
+        // 1. 按量计费抢 4 张 RTX 3090 (上限 1.8 元/时)
+        const mockPayg = mountMockCreatePage(sandbox, {
+          initialBilling: '包日',
+          initialRegion: '北京A区',
+          initialGpuFilter: '全部',
+          imagePreselected: true,
+          hostsByRegion: {
+            '北京A区': [{ hostName: '北京A-99机', gpuName: 'RTX 3090 (24GB)', idle: 4, hourlyPrice: 1.68, dailyPrice: 36 }]
+          }
+        });
+        const cfgPayg = Object.assign({}, api.DEFAULT_CONFIG, {
+          billingType: 'payg',
+          gpuModel: 'RTX 3090',
+          requiredGpuCount: 4,
+          maxUnitPrice: 1.8,
+          targetRegions: ['北京A区']
+        });
+        const enginePayg = api.createSniperEngine({
+          root: sandbox,
+          config: cfgPayg,
+          breaker: api.createCircuitBreaker(createMemStorage())
+        });
+        assertEqual(await enginePayg.step(), 'SWITCHED_BILLING_MODE', '第1拍切按量计费');
+        assertEqual(mockPayg.state.billing, '按量计费');
+        assertEqual(await enginePayg.step(), 'SWITCHED_GPU_FILTER', '第2拍切 RTX 3090 筛选');
+        assertEqual(mockPayg.state.gpuFilter, 'RTX 3090');
+        assertEqual(await enginePayg.step(), 'ORDERED', '第3拍成功按量抢下4张3090');
+        assertEqual(mockPayg.state.gpuCount, 4);
+        assertEqual(mockPayg.state.createClickCount, 1);
+
+        // 2. 包月计费抢 1 张 A100 (上限 3500 元/月)
+        const mockMonth = mountMockCreatePage(sandbox, {
+          initialBilling: '按量计费',
+          initialRegion: '西北企业区',
+          initialGpuFilter: 'A100',
+          imagePreselected: true,
+          hostsByRegion: {
+            '西北企业区': [{ hostName: '西北企-05机', gpuName: 'A100-SXM4-80GB', idle: 1, monthlyPrice: 3200, hourlyPrice: 7.5 }]
+          }
+        });
+        const engineMonth = api.createSniperEngine({
+          root: sandbox,
+          config: Object.assign({}, api.DEFAULT_CONFIG, {
+            billingType: 'monthly',
+            gpuModel: 'A100',
+            requiredGpuCount: 1,
+            maxUnitPrice: 3500,
+            targetRegions: ['西北企业区']
+          }),
+          breaker: api.createCircuitBreaker(createMemStorage())
+        });
+        assertEqual(await engineMonth.step(), 'SWITCHED_BILLING_MODE');
+        assertEqual(mockMonth.state.billing, '包月');
+        assertEqual(await engineMonth.step(), 'ORDERED');
+        assertEqual(mockMonth.state.gpuCount, 1);
+
+        // 3. 包年计费但当前页面无包年按钮 -> 明确返回 BILLING_OPTION_UNSUPPORTED 绝不误买其他周期
+        const mockNoYear = mountMockCreatePage(sandbox, {
+          initialBilling: '包月',
+          initialRegion: '重庆A区',
+          billingOptions: ['按量计费', '包日', '包周', '包月'],
+          imagePreselected: true,
+          hostsByRegion: {
+            '重庆A区': [{ hostName: '重庆301机', gpuName: 'RTX 4090', idle: 2, monthlyPrice: 1200 }]
+          }
+        });
+        const engineYear = api.createSniperEngine({
+          root: sandbox,
+          config: Object.assign({}, api.DEFAULT_CONFIG, {
+            billingType: 'yearly',
+            gpuModel: 'RTX 4090',
+            requiredGpuCount: 2,
+            maxUnitPrice: 14000,
+            targetRegions: ['重庆A区']
+          }),
+          breaker: api.createCircuitBreaker(createMemStorage())
+        });
+        assertEqual(await engineYear.step(), 'BILLING_OPTION_UNSUPPORTED');
+        assertEqual(mockNoYear.state.createClickCount, 0);
       });
 
       summaryEl.dataset.status = failed === 0 ? 'pass' : 'fail';

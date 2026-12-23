@@ -18,16 +18,107 @@
   const STORAGE_LOCK_KEY = '__AUTODL_4090_SNIPER_ORDER_LOCK__';
   const STORAGE_CONFIG_KEY = '__AUTODL_4090_SNIPER_CONFIG_V1__';
 
+  const BILLING_MODES = Object.freeze({
+    payg: Object.freeze({
+      key: 'payg',
+      label: '按量',
+      fullLabel: '按量计费',
+      unitText: '元/时',
+      shortUnit: '时',
+      defaultCap: 3.5,
+      tabPattern: /^(?:按量计费|按量付费|按量)(?:特惠|优惠|推荐)?$/,
+      priceRegex: /(?:￥|¥|RMB)?\s*(\d+(?:\.\d+)?)\s*(?:元)?\s*\/\s*(?:时|小时)/i,
+      conflictFooterUnit: /\/\s*(?:日|天|周|月|年)/
+    }),
+    daily: Object.freeze({
+      key: 'daily',
+      label: '包日',
+      fullLabel: '包日',
+      unitText: '元/日',
+      shortUnit: '日',
+      defaultCap: 50,
+      tabPattern: /^(?:包日|按天|包天)(?:特惠|优惠|推荐|\d.*)?$/,
+      priceRegex: /(?:￥|¥|RMB)?\s*(\d+(?:\.\d+)?)\s*(?:元)?\s*\/\s*(?:日|天)/i,
+      conflictFooterUnit: /\/\s*(?:时|小时|周|月|年)/
+    }),
+    weekly: Object.freeze({
+      key: 'weekly',
+      label: '包周',
+      fullLabel: '包周',
+      unitText: '元/周',
+      shortUnit: '周',
+      defaultCap: 320,
+      tabPattern: /^(?:包周|按周)(?:特惠|优惠|推荐)?$/,
+      priceRegex: /(?:￥|¥|RMB)?\s*(\d+(?:\.\d+)?)\s*(?:元)?\s*\/\s*周/i,
+      conflictFooterUnit: /\/\s*(?:时|小时|日|天|月|年)/
+    }),
+    monthly: Object.freeze({
+      key: 'monthly',
+      label: '包月',
+      fullLabel: '包月',
+      unitText: '元/月',
+      shortUnit: '月',
+      defaultCap: 1300,
+      tabPattern: /^(?:包月|按月)(?:特惠|优惠|推荐)?$/,
+      priceRegex: /(?:￥|¥|RMB)?\s*(\d+(?:\.\d+)?)\s*(?:元)?\s*\/\s*月/i,
+      conflictFooterUnit: /\/\s*(?:时|小时|日|天|周|年)/
+    }),
+    yearly: Object.freeze({
+      key: 'yearly',
+      label: '包年',
+      fullLabel: '包年',
+      unitText: '元/年',
+      shortUnit: '年',
+      defaultCap: 14000,
+      tabPattern: /^(?:包年|按年|1年|12个月)(?:特惠|优惠|推荐)?$/,
+      priceRegex: /(?:￥|¥|RMB)?\s*(\d+(?:\.\d+)?)\s*(?:元)?\s*\/\s*年/i,
+      conflictFooterUnit: /\/\s*(?:时|小时|日|天|周|月)/
+    })
+  });
+
+  const DEFAULT_PRICE_CAPS = Object.freeze({
+    payg: 3.5,
+    daily: 50,
+    weekly: 320,
+    monthly: 1300,
+    yearly: 14000
+  });
+
   const DEFAULT_CONFIG = Object.freeze({
+    billingType: 'daily',
+    gpuModel: 'RTX 4090',
     targetRegions: Object.freeze(['西北B区', '北京B区', '重庆A区', '内蒙B区']),
     requiredGpuCount: 2,
+    maxUnitPrice: 50,
     maxDailyUnitPrice: 50,
+    priceCapByBilling: DEFAULT_PRICE_CAPS,
     minIntervalMs: 1000,
     maxIntervalMs: 2000,
     backoffMs: 5000,
     allow4090D: false,
     webhookUrl: ''
   });
+
+  function resolveUnitPriceCap(rawConfig) {
+    const c = rawConfig || {};
+    const bType = c.billingType && BILLING_MODES[c.billingType] ? c.billingType : 'daily';
+    if (c.maxUnitPrice !== undefined && Number.isFinite(Number(c.maxUnitPrice)) && Number(c.maxUnitPrice) > 0) {
+      // 若用户只改了旧字段 maxDailyUnitPrice 而 maxUnitPrice 仍是默认 50，优先尊重旧字段
+      if (
+        bType === 'daily' &&
+        c.maxDailyUnitPrice !== undefined &&
+        Number(c.maxDailyUnitPrice) !== 50 &&
+        Number(c.maxUnitPrice) === 50
+      ) {
+        return Number(c.maxDailyUnitPrice);
+      }
+      return Number(c.maxUnitPrice);
+    }
+    if (c.maxDailyUnitPrice !== undefined && Number.isFinite(Number(c.maxDailyUnitPrice)) && Number(c.maxDailyUnitPrice) > 0) {
+      return Number(c.maxDailyUnitPrice);
+    }
+    return BILLING_MODES[bType].defaultCap;
+  }
 
   function escapeHtml(str) {
     return String(str == null ? '' : str)
@@ -101,15 +192,38 @@
     return null;
   }
 
+  function escapeRegExp(str) {
+    return String(str).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  }
+
+  function buildGpuMatchRegex(gpuModel, allow4090D) {
+    const raw = String(gpuModel || 'RTX 4090').trim();
+    if (!raw) return null;
+    // 将空格转为 \s*，同时兼容 "4090D" 与 "4090 D"、"3080Ti" 与 "3080 Ti" 两种写法
+    let pattern = escapeRegExp(raw)
+      .replace(/\s+/g, '\\s*')
+      .replace(/(\d)(D|Ti|SUPER)$/i, '$1\\s*$2');
+
+    const hasExplicitVariantSuffix = /(?:\bTi|\bSUPER|\d\s*D|\bPro|\bAda)$/i.test(raw);
+    let lookahead = '(?![0-9])';
+    if (!hasExplicitVariantSuffix) {
+      if (allow4090D && /4090$/i.test(raw)) {
+        lookahead = '(?![0-9])(?!\\s*(?:Ti\\b|SUPER\\b|Pro\\b|Ada\\b))';
+      } else {
+        lookahead = '(?![0-9])(?!\\s*(?:Ti\\b|SUPER\\b|D(?![a-zA-Z])|Pro\\b|Ada\\b))';
+      }
+    }
+    return new RegExp('(?<![A-Za-z0-9])' + pattern + lookahead, 'i');
+  }
+
   function matchGpuModel(text, options) {
     if (!text) return false;
-    const allow4090D = Boolean(options && options.allow4090D);
-    const s = String(text);
-    if (!/RTX\s*4090/i.test(s)) return false;
-    if (!allow4090D && /RTX\s*4090\s*D(?![a-zA-Z])/i.test(s)) {
-      return false;
-    }
-    return true;
+    const opts = options || {};
+    const targetModel = opts.gpuModel || 'RTX 4090';
+    const allow4090D = Boolean(opts.allow4090D);
+    const re = buildGpuMatchRegex(targetModel, allow4090D);
+    if (!re) return false;
+    return re.test(String(text));
   }
 
   function parseIdleGpuCount(text) {
@@ -128,14 +242,20 @@
     return null;
   }
 
-  function parseDailyPrice(text) {
+  function parsePriceByBilling(text, billingType) {
     if (!text) return null;
+    const mode = BILLING_MODES[billingType || 'daily'];
+    if (!mode) return null;
     const s = String(text);
-    const m = s.match(/(?:￥|¥|RMB)?\s*(\d+(?:\.\d+)?)\s*(?:元)?\s*\/\s*(?:日|天)/i);
+    const m = s.match(mode.priceRegex);
     if (!m) return null;
     const val = parseFloat(m[1]);
     if (!Number.isFinite(val) || val <= 0) return null;
     return val;
+  }
+
+  function parseDailyPrice(text) {
+    return parsePriceByBilling(text, 'daily');
   }
 
   const TOTAL_KEYWORD_RE = /(?:费用合计|应付金额|实付金额|总费用|总价|总计|合计|应付|实付|需付)/g;
@@ -151,11 +271,12 @@
     return lastMatchEnd !== -1 ? s.slice(lastMatchEnd) : s;
   }
 
-  function parseTotalOrderPrice(text) {
+  function parseTotalOrderPrice(text, billingType) {
     if (!text) return null;
     const s = String(text);
     const targetSlice = extractAfterTotalKeyword(s);
-    if (/\/\s*(?:时|小时)/.test(targetSlice)) {
+    const mode = BILLING_MODES[billingType || 'daily'];
+    if (mode && mode.conflictFooterUnit.test(targetSlice)) {
       return null;
     }
     const m = targetSlice.match(/(?:￥|¥|RMB)\s*(\d+(?:\.\d+)?)|(\d+(?:\.\d+)?)\s*元/i);
@@ -192,10 +313,14 @@
     return false;
   }
 
-  function evaluateHostRow(rowEl, config, isDailyModeActive) {
-    const cfg = Object.assign({}, DEFAULT_CONFIG, config || {});
-    if (!isDailyModeActive) {
-      return { matched: false, reason: 'NOT_DAILY_MODE' };
+  function evaluateHostRow(rowEl, config, isTargetBillingActive) {
+    const rawCfg = config || {};
+    const cfg = Object.assign({}, DEFAULT_CONFIG, rawCfg);
+    const bType = cfg.billingType && BILLING_MODES[cfg.billingType] ? cfg.billingType : 'daily';
+    const priceCap = resolveUnitPriceCap(rawCfg);
+
+    if (!isTargetBillingActive) {
+      return { matched: false, reason: 'WRONG_BILLING_MODE' };
     }
     if (!rowEl || isRowDisabled(rowEl)) {
       return { matched: false, reason: 'ROW_DISABLED' };
@@ -205,7 +330,7 @@
     const texts = cells.length > 0 ? cells.map((td) => (td.textContent || '').trim()) : [(rowEl.textContent || '').trim()];
     const fullText = texts.join(' | ');
 
-    if (!matchGpuModel(fullText, { allow4090D: cfg.allow4090D })) {
+    if (!matchGpuModel(fullText, { gpuModel: cfg.gpuModel, allow4090D: cfg.allow4090D })) {
       return { matched: false, reason: 'GPU_MISMATCH' };
     }
 
@@ -225,22 +350,23 @@
       };
     }
 
-    let dailyPrice = null;
+    let unitPrice = null;
     for (let i = 0; i < texts.length; i++) {
-      dailyPrice = parseDailyPrice(texts[i]);
-      if (dailyPrice !== null) break;
+      unitPrice = parsePriceByBilling(texts[i], bType);
+      if (unitPrice !== null) break;
     }
-    if (dailyPrice === null) {
-      dailyPrice = parseDailyPrice(fullText);
+    if (unitPrice === null) {
+      unitPrice = parsePriceByBilling(fullText, bType);
     }
-    if (dailyPrice === null) {
-      return { matched: false, reason: 'NO_DAILY_PRICE_UNIT', idle: idleInfo.idle };
+    if (unitPrice === null) {
+      return { matched: false, reason: 'NO_MATCHING_PRICE_UNIT', idle: idleInfo.idle };
     }
-    if (dailyPrice > cfg.maxDailyUnitPrice) {
+    if (unitPrice > priceCap) {
       return {
         matched: false,
         reason: 'PRICE_EXCEEDS_CAP',
-        dailyPrice,
+        unitPrice,
+        dailyPrice: unitPrice,
         idle: idleInfo.idle
       };
     }
@@ -249,9 +375,11 @@
     return {
       matched: true,
       reason: 'OK',
+      billingType: bType,
       idle: idleInfo.idle,
       total: idleInfo.total,
-      dailyPrice,
+      unitPrice,
+      dailyPrice: unitPrice,
       hostName
     };
   }
@@ -570,17 +698,23 @@
       return null;
     }
 
-    function findBillingOption() {
+    function findBillingOption(billingType) {
+      const mode = BILLING_MODES[billingType || 'daily'] || BILLING_MODES.daily;
       const candidates = Array.from(root.querySelectorAll('.el-radio-button, .el-radio, .el-tabs__item'));
+      let sawAnyBillingTab = false;
       for (let i = 0; i < candidates.length; i++) {
         const el = candidates[i];
         if (el.closest && el.closest('#autodl-sniper-hud')) continue;
         const txt = (el.textContent || '').replace(/\s+/g, '').trim();
-        if (txt.length <= 10 && /^(?:包日|按天|包天)/.test(txt) && !/(?:按量|包周|包月)/.test(txt)) {
-          return el;
+        if (!txt || txt.length > 14) continue;
+        if (/^(?:按量计费|按量付费|按量|包日|按天|包天|包周|按周|包月|按月|包年|按年)/.test(txt)) {
+          sawAnyBillingTab = true;
+        }
+        if (mode.tabPattern.test(txt)) {
+          return { el, sawAnyBillingTab: true };
         }
       }
-      return null;
+      return { el: null, sawAnyBillingTab };
     }
 
     function findTargetRegionTabs() {
@@ -616,26 +750,37 @@
     // 返回是否触发了筛选项变更（触发变更时需等待下一拍表格刷新）
     function syncGpuModelFilter() {
       const items = Array.from(root.querySelectorAll('.el-checkbox, .el-radio-button, .gpu-filter-btn'));
-      let btn4090 = null;
+      const targetModel = String(config.gpuModel || 'RTX 4090').trim();
+      let primaryBtn = null;
       let btn4090D = null;
 
       for (let i = 0; i < items.length; i++) {
         const el = items[i];
         if (el.closest && el.closest('#autodl-sniper-hud')) continue;
-        const txt = (el.textContent || '').replace(/\s+/g, ' ').trim();
-        if (/^RTX\s*4090(?:\s*[\(（]\d+[\)）])?$/i.test(txt)) {
-          btn4090 = el;
-        } else if (/^RTX\s*4090\s*D(?:\s*[\(（]\d+[\)）])?$/i.test(txt)) {
+        const rawTxt = (el.textContent || '').replace(/\s+/g, ' ').trim();
+        // 剥离末尾括号余量数字如 "RTX 4090 (2)" -> "RTX 4090"
+        const cleanLabel = rawTxt.replace(/\s*[\(（]\d+[\)）]\s*$/, '').trim();
+        if (!cleanLabel || cleanLabel === '全部') continue;
+        if (matchGpuModel(cleanLabel, { gpuModel: targetModel, allow4090D: false })) {
+          primaryBtn = el;
+        } else if (/^RTX\s*4090\s*D$/i.test(cleanLabel)) {
           btn4090D = el;
         }
       }
 
       let changed = false;
-      if (btn4090 && !isControlDisabled(btn4090) && !isOptionActive(btn4090)) {
-        triggerClick(btn4090);
+      if (primaryBtn && !isControlDisabled(primaryBtn) && !isOptionActive(primaryBtn)) {
+        triggerClick(primaryBtn);
         changed = true;
       }
-      if (config.allow4090D && btn4090D && btn4090D.classList.contains('el-checkbox') && !isControlDisabled(btn4090D) && !isOptionActive(btn4090D)) {
+      if (
+        /4090$/i.test(targetModel) &&
+        config.allow4090D &&
+        btn4090D &&
+        btn4090D.classList.contains('el-checkbox') &&
+        !isControlDisabled(btn4090D) &&
+        !isOptionActive(btn4090D)
+      ) {
         triggerClick(btn4090D);
         changed = true;
       }
@@ -828,12 +973,12 @@
       return areImageInputsFilled();
     }
 
-    function readFooterTotalPrice() {
+    function readFooterTotalPrice(billingType) {
+      const mode = BILLING_MODES[billingType || 'daily'] || BILLING_MODES.daily;
       const candidates = Array.from(root.querySelectorAll('.order-total, .order-footer, .price-total, .footer, div, span')).filter(
         (el) => !(el.closest && el.closest('#autodl-sniper-hud'))
       );
 
-      // 优先选择最内层包含合计关键词的元素
       let bestText = '';
       for (let i = 0; i < candidates.length; i++) {
         const el = candidates[i];
@@ -852,14 +997,14 @@
       }
 
       if (!bestText) {
-        return { isHourly: false, price: null };
+        return { unitMismatch: false, price: null };
       }
       const afterKeyword = extractAfterTotalKeyword(bestText);
-      if (/\/\s*(?:时|小时)/.test(afterKeyword)) {
-        return { isHourly: true, price: null };
+      if (mode.conflictFooterUnit.test(afterKeyword)) {
+        return { unitMismatch: true, price: null };
       }
-      const p = parseTotalOrderPrice(bestText);
-      return { isHourly: false, price: p };
+      const p = parseTotalOrderPrice(bestText, mode.key);
+      return { unitMismatch: false, price: p };
     }
 
     function findCreateButton() {
@@ -938,17 +1083,30 @@
           return 'WAITING_LOADING';
         }
 
-        const dailyBtn = findBillingOption();
-        if (!dailyBtn) {
-          onLog('等待创建实例页面加载“包日”计费选项...', 'warn');
+        const bType = config.billingType && BILLING_MODES[config.billingType] ? config.billingType : 'daily';
+        const billingMode = BILLING_MODES[bType];
+        const unitCap = resolveUnitPriceCap(config);
+        const billingLookup = findBillingOption(bType);
+
+        if (!billingLookup.el) {
+          if (billingLookup.sawAnyBillingTab) {
+            onLog(
+              '⚠️ 当前页面未提供【' + billingMode.fullLabel + '】计费选项（算力市场个人主机通常仅支持按量/包日/包周/包月），请切换计费方式！',
+              'error'
+            );
+            emitState('BILLING_OPTION_UNSUPPORTED');
+            return 'BILLING_OPTION_UNSUPPORTED';
+          }
+          onLog('等待创建实例页面加载【' + billingMode.fullLabel + '】计费选项...', 'warn');
           emitState('WAITING_LOADING');
           return 'WAITING_LOADING';
         }
-        if (!isOptionActive(dailyBtn)) {
-          triggerClick(dailyBtn);
-          onLog('已自动切换计费方式为【包日】', 'info');
-          emitState('SWITCHED_BILLING_DAILY');
-          return 'SWITCHED_BILLING_DAILY';
+        if (!isOptionActive(billingLookup.el)) {
+          triggerClick(billingLookup.el);
+          onLog('已自动切换计费方式为【' + billingMode.fullLabel + '】', 'info');
+          const switchCode = bType === 'daily' ? 'SWITCHED_BILLING_DAILY' : 'SWITCHED_BILLING_MODE';
+          emitState(switchCode);
+          return switchCode;
         }
 
         const regionInfo = findTargetRegionTabs();
@@ -973,7 +1131,7 @@
 
         // 若显卡筛选刚刚发生点击切换，等待下一拍表格异步更新后再扫描
         if (syncGpuModelFilter()) {
-          onLog('已自动勾选【RTX 4090' + (config.allow4090D ? ' / 4090D' : '') + '】筛选，等待列表刷新...', 'info');
+          onLog('已自动勾选【' + (config.gpuModel || 'RTX 4090') + '】筛选，等待列表刷新...', 'info');
           emitState('SWITCHED_GPU_FILTER');
           return 'SWITCHED_GPU_FILTER';
         }
@@ -989,8 +1147,8 @@
 
         if (candidates.length > 0) {
           candidates.sort((a, b) => {
-            if (a.evalResult.dailyPrice !== b.evalResult.dailyPrice) {
-              return a.evalResult.dailyPrice - b.evalResult.dailyPrice;
+            if (a.evalResult.unitPrice !== b.evalResult.unitPrice) {
+              return a.evalResult.unitPrice - b.evalResult.unitPrice;
             }
             return b.evalResult.idle - a.evalResult.idle;
           });
@@ -1005,22 +1163,24 @@
               '】空闲 ' +
               hostMeta.idle +
               ' 卡 | ￥' +
-              hostMeta.dailyPrice +
-              '/日，准备锁定双卡！',
+              hostMeta.unitPrice +
+              '/' +
+              billingMode.shortUnit +
+              '，准备锁定 ' +
+              config.requiredGpuCount +
+              ' 卡！',
             'success'
           );
 
-          // 单次精准点击主机行（若点 radio 后仍未激活再补点 tr）
           const radioEl = best.row.querySelector('.el-radio, input[type="radio"]');
           triggerClick(radioEl || best.row);
           await sleep(30);
 
-          // 严格校验 GPU 数量已成功切换并激活为 2 卡，严防误买成 1 卡
           if (!selectAndVerifyGpuAmount(config.requiredGpuCount)) {
             onLog(
               '🛑 安全中止：未能将 GPU 数量切换为 ' +
                 config.requiredGpuCount +
-                ' 卡（可能该主机刚被抢走 1 张导致 2 卡禁用），跳过不买单卡！',
+                ' 卡（可能该主机刚被抢走或不支持该卡数），跳过！',
               'error'
             );
             emitState('ABORTED_GPU_COUNT_FAILED');
@@ -1028,7 +1188,6 @@
           }
           await sleep(30);
 
-          // 严格校验官方基础镜像已选上，未选上绝不锁死熔断器也不盲点创建
           const imageOk = await ensureBaseImageSelected();
           if (!imageOk) {
             onLog('⚠️ 未能自动选定基础镜像，已放弃本次提交（您也可在页面手动选好一个基础镜像后继续挂机）', 'warn');
@@ -1037,10 +1196,10 @@
           }
           await sleep(30);
 
-          const maxTotalBudget = Number(config.maxDailyUnitPrice) * Number(config.requiredGpuCount);
-          const footerCheck = readFooterTotalPrice();
-          if (footerCheck.isHourly) {
-            onLog('🛑 安全拦截：底部结算单位异常显示按小时计费，已中止提交！', 'error');
+          const maxTotalBudget = Number(unitCap) * Number(config.requiredGpuCount);
+          const footerCheck = readFooterTotalPrice(bType);
+          if (footerCheck.unitMismatch) {
+            onLog('🛑 安全拦截：底部结算计费单位与所选【' + billingMode.fullLabel + '】不一致，已中止提交！', 'error');
             emitState('ABORTED_OVER_BUDGET');
             return 'ABORTED_OVER_BUDGET';
           }
@@ -1060,9 +1219,14 @@
             const orderRecord = {
               region: state.currentRegion || '目标区',
               hostName: hostMeta.hostName,
-              dailyPrice: hostMeta.dailyPrice,
+              gpuModel: config.gpuModel || 'RTX 4090',
+              billingType: bType,
+              billingLabel: billingMode.fullLabel,
+              shortUnit: billingMode.shortUnit,
+              unitPrice: hostMeta.unitPrice,
+              dailyPrice: hostMeta.unitPrice,
               gpuCount: config.requiredGpuCount,
-              totalPrice: footerCheck.price !== null ? footerCheck.price : hostMeta.dailyPrice * config.requiredGpuCount,
+              totalPrice: footerCheck.price !== null ? footerCheck.price : hostMeta.unitPrice * config.requiredGpuCount,
               webhookSent: Boolean(config.webhookUrl)
             };
             if (!breaker.tryAcquire(orderRecord)) {
@@ -1078,7 +1242,7 @@
             if (postCheck.status === 'INSUFFICIENT_BALANCE') {
               breaker.reset();
               timer.stop();
-              onLog('🛑 下单失败：账户余额不足以支付双卡包日预付款，已暂停挂机，请充值后重新点击【开始挂机】！', 'error');
+              onLog('🛑 下单失败：账户余额不足，已暂停挂机，请充值后重新点击【开始挂机】！', 'error');
               emitState('ABORTED_INSUFFICIENT_BALANCE');
               return 'ABORTED_INSUFFICIENT_BALANCE';
             }
@@ -1099,9 +1263,15 @@
                 orderRecord.hostName +
                 '】' +
                 orderRecord.gpuCount +
-                'x RTX 4090 包日（单卡 ￥' +
-                orderRecord.dailyPrice +
-                '/日）',
+                'x ' +
+                orderRecord.gpuModel +
+                ' ' +
+                orderRecord.billingLabel +
+                '（单卡 ￥' +
+                orderRecord.unitPrice +
+                '/' +
+                orderRecord.shortUnit +
+                '）',
               'success'
             );
             onSuccess(orderRecord);
@@ -1115,7 +1285,20 @@
           const nextTab = orderedTabs[nextIdx];
           triggerClick(nextTab.el);
           state.currentRegion = nextTab.name;
-          onLog('[' + state.pollCount + '] ' + (orderedTabs[activeTargetIdx] ? orderedTabs[activeTargetIdx].name : '当前区') + ' 无空闲双卡 -> 切【' + nextTab.name + '】', 'info');
+          onLog(
+            '[' +
+              state.pollCount +
+              '] ' +
+              (orderedTabs[activeTargetIdx] ? orderedTabs[activeTargetIdx].name : '当前区') +
+              ' 无达标 ' +
+              config.requiredGpuCount +
+              'x ' +
+              (config.gpuModel || 'RTX 4090') +
+              ' -> 切【' +
+              nextTab.name +
+              '】',
+            'info'
+          );
           emitState('ROTATED_REGION');
           return 'ROTATED_REGION';
         }
@@ -1674,12 +1857,15 @@
   const exported = {
     STORAGE_LOCK_KEY,
     STORAGE_CONFIG_KEY,
+    BILLING_MODES,
+    DEFAULT_PRICE_CAPS,
     DEFAULT_CONFIG,
     loadSavedConfig,
     saveConfigToStorage,
     matchTargetRegion,
     matchGpuModel,
     parseIdleGpuCount,
+    parsePriceByBilling,
     parseDailyPrice,
     parseTotalOrderPrice,
     evaluateHostRow,
