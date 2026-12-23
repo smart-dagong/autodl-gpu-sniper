@@ -62,6 +62,7 @@
         createClickCount: 0,
         dialogConfirmCount: 0,
         visitedRegions: [],
+        networkRefreshCount: 0,
         loading: Boolean(opts.loading),
         rateLimitMsg: opts.rateLimitMsg || '',
         overrideTotalPrice: opts.overrideTotalPrice || null
@@ -69,6 +70,17 @@
 
       const regions = opts.regions || ['西北企业区', '西北B区', '北京A区', '北京B区', '重庆A区', '内蒙B区'];
       const hostsByRegion = opts.hostsByRegion || {};
+      let gpuFilterOptions = (opts.gpuFilterOptions || ['全部', 'RTX 4090', 'RTX 4090D', 'RTX 3090', 'A100']).slice();
+
+      function triggerRealRefresh(source) {
+        state.networkRefreshCount++;
+        if (typeof opts.onNetworkRefresh === 'function') {
+          const patch = opts.onNetworkRefresh({ source, state, hostsByRegion, gpuFilterOptions });
+          if (patch && Array.isArray(patch.gpuFilterOptions)) {
+            gpuFilterOptions = patch.gpuFilterOptions.slice();
+          }
+        }
+      }
 
       function render() {
         const rows = hostsByRegion[state.region] || [];
@@ -111,7 +123,6 @@
           : (state.selectedHost ? getHostActiveUnitPrice(state.selectedHost) * state.gpuCount : 0);
 
         const billingOptions = opts.billingOptions || ['按量计费', '包日', '包周', '包月'];
-        const gpuFilterOptions = opts.gpuFilterOptions || ['全部', 'RTX 4090', 'RTX 4090D', 'RTX 3090', 'A100'];
 
         container.innerHTML =
           '<div class="mock-autodl-create">' +
@@ -162,22 +173,35 @@
       function bindEvents() {
         container.querySelectorAll('[data-billing]').forEach((el) => {
           el.addEventListener('click', () => {
-            state.billing = el.getAttribute('data-billing');
+            const nextBilling = el.getAttribute('data-billing');
+            if (state.billing === nextBilling) return; // 真实 Element UI 点击已激活单选按钮不触发 change 刷新
+            state.billing = nextBilling;
+            triggerRealRefresh('billing');
             render();
           });
         });
         container.querySelectorAll('[data-region]').forEach((el) => {
           el.addEventListener('click', () => {
             const r = el.getAttribute('data-region');
+            if (state.region === r) return; // 真实 Element UI 点击已激活地区单选按钮不触发任何请求！
             state.region = r;
             state.visitedRegions.push(r);
             state.selectedHost = null;
+            triggerRealRefresh('region');
             render();
           });
         });
         container.querySelectorAll('[data-gpu]').forEach((el) => {
           el.addEventListener('click', () => {
-            state.gpuFilter = el.getAttribute('data-gpu');
+            const g = el.getAttribute('data-gpu');
+            // 模拟复选框：若点击已勾选的具体卡型则取消勾选回“全部”，点击未勾选项则选中它；点击已激活的“全部”无变化
+            if (state.gpuFilter === g) {
+              if (g === '全部') return;
+              state.gpuFilter = '全部';
+            } else {
+              state.gpuFilter = g;
+            }
+            triggerRealRefresh('gpu');
             render();
           });
         });
@@ -1196,6 +1220,91 @@
         engYear.start();
         await new Promise((r) => setTimeout(r, 80));
         assertEqual(engYear.getState().running, false, '不支持包年时应自动停止轮询防日志刷屏');
+      });
+
+      // === Bugfix Regression: 单大区 + 单 GPU 类型强制刷新测试 ===
+      await test('test_single_region_single_gpu_forces_real_refresh_and_updates_gpu_types', async () => {
+        // 场景 A：页面有多个地区按钮，但用户在配置中只勾选了 1 个大区（重庆A区）+ 1 个 GPU（RTX 4090）
+        // 初始重庆A区无空闲 4090（且远端在第 1 次刷新后才放出新卡和更新 GPU类型余量角标，不调 render 除非触发真实刷新！）
+        let remoteReleased = false;
+        const mock = mountMockCreatePage(sandbox, {
+          initialBilling: '包日',
+          initialRegion: '重庆A区',
+          initialGpuFilter: 'RTX 4090 (0)',
+          imagePreselected: true,
+          gpuFilterOptions: ['全部', 'RTX 4090 (0)', 'RTX 3090 (3)'],
+          hostsByRegion: {
+            '重庆A区': [{ hostName: '重庆301机', gpuName: 'RTX 4090', idle: 0, dailyPrice: 48.0 }],
+            '西北B区': []
+          },
+          onNetworkRefresh: ({ source, state, hostsByRegion, gpuFilterOptions }) => {
+            if (remoteReleased && state.region === '重庆A区') {
+              hostsByRegion['重庆A区'] = [
+                { hostName: '重庆308机', gpuName: 'RTX 4090', idle: 2, dailyPrice: 47.5 }
+              ];
+              return { gpuFilterOptions: ['全部', 'RTX 4090 (2)', 'RTX 3090 (3)'] };
+            }
+          }
+        });
+
+        const engine = api.createSniperEngine({
+          root: sandbox,
+          config: Object.assign({}, api.DEFAULT_CONFIG, {
+            billingType: 'daily',
+            gpuModel: 'RTX 4090',
+            requiredGpuCount: 2,
+            maxUnitPrice: 50,
+            targetRegions: ['重庆A区'] // 只选 1 个区！
+          }),
+          breaker: api.createCircuitBreaker(createMemStorage())
+        });
+
+        // 远端放出 2 张卡，但前端如果不触发真正的刷新事件，DOM 永远停留在 idle: 0 和 RTX 4090 (0)！
+        remoteReleased = true;
+        const r1 = await engine.step();
+        assertEqual(r1, 'ROTATED_REGION', '第1拍旧DOM无卡，应在末尾触发单区强制刷新');
+        assert(mock.state.networkRefreshCount >= 1, '单区单GPU下必须触发真实状态变更刷新而非空点已激活按钮');
+        assertEqual(mock.state.region, '重庆A区', '刷新结束后必须稳稳回到唯一目标大区');
+        assert(sandbox.textContent.indexOf('RTX 4090 (2)') !== -1, 'GPU类型栏余量必须被同步刷新为 RTX 4090 (2)');
+
+        // 第2拍扫描刚刚刷新出来的新列表并直接下单抢卡！
+        const r2 = await engine.step();
+        assertEqual(r2, 'ORDERED', '单区强制刷新后第2拍应立即抢下新放出的双卡');
+        assertEqual(mock.state.createClickCount, 1);
+
+        // 场景 B：极端情况——页面上总共只有 1 个地区按钮（无邻区可借道），通过 GPU 筛选项 Toggle 兜底依然能触发真实刷新
+        let remoteReleasedSingleDom = false;
+        const mockOnlyOneTab = mountMockCreatePage(sandbox, {
+          initialBilling: '包日',
+          initialRegion: '重庆A区',
+          regions: ['重庆A区'], // 页面上仅此 1 个地区按钮
+          initialGpuFilter: 'RTX 4090',
+          imagePreselected: true,
+          hostsByRegion: {
+            '重庆A区': [{ hostName: '重庆301机', gpuName: 'RTX 4090', idle: 0, dailyPrice: 48.0 }]
+          },
+          onNetworkRefresh: ({ hostsByRegion }) => {
+            if (remoteReleasedSingleDom) {
+              hostsByRegion['重庆A区'] = [
+                { hostName: '重庆399机', gpuName: 'RTX 4090', idle: 2, dailyPrice: 46.0 }
+              ];
+            }
+          }
+        });
+        const engine2 = api.createSniperEngine({
+          root: sandbox,
+          config: Object.assign({}, api.DEFAULT_CONFIG, {
+            targetRegions: ['重庆A区'],
+            gpuModel: 'RTX 4090',
+            requiredGpuCount: 2,
+            maxUnitPrice: 50
+          }),
+          breaker: api.createCircuitBreaker(createMemStorage())
+        });
+        remoteReleasedSingleDom = true;
+        await engine2.step();
+        assert(mockOnlyOneTab.state.networkRefreshCount >= 1, '无邻区按钮时通过 GPU/计费 Toggle 兜底触发真实刷新');
+        assertEqual(await engine2.step(), 'ORDERED');
       });
 
       summaryEl.dataset.status = failed === 0 ? 'pass' : 'fail';

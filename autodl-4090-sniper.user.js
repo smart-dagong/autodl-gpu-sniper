@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         AutoDL 智能多卡监控与自动抢卡助手 (可视化配置版)
 // @namespace    https://www.autodl.com/
-// @version      2.0.0
+// @version      2.0.1
 // @description  在 AutoDL 创建实例页可视化点选目标大区、显卡型号(4090/5090/3090/A100/H800等)、同机卡数、单卡上限、轮询间隔及计费方式(按量/包日/包周/包月/包年)，自动选基础镜像下单开机占卡并持续响铃/Webhook提醒
 // @author       AutoDL GPU Sniper
 // @match        https://www.autodl.com/create*
@@ -699,6 +699,21 @@
     return false;
   }
 
+  function readCleanNodeText(el) {
+    if (!el) return '';
+    if (el.children && el.children.length > 1 && el.children.length <= 6) {
+      const parts = [];
+      for (let i = 0; i < el.children.length; i++) {
+        const t = (el.children[i].textContent || '').trim();
+        if (t) parts.push(t);
+      }
+      if (parts.length > 0) {
+        return parts.join(' ').replace(/\s+/g, ' ').trim();
+      }
+    }
+    return (el.textContent || '').replace(/\s+/g, ' ').trim();
+  }
+
   function triggerClick(el) {
     if (!el) return false;
     if (typeof el.click === 'function') {
@@ -824,25 +839,37 @@
     }
 
     // 返回是否触发了筛选项变更（触发变更时需等待下一拍表格刷新）
-    function syncGpuModelFilter() {
+    function findGpuFilterButtons() {
       const items = Array.from(root.querySelectorAll('.el-checkbox, .el-radio-button, .gpu-filter-btn'));
       const targetModel = String(config.gpuModel || 'RTX 4090').trim();
       let primaryBtn = null;
       let btn4090D = null;
+      let fallbackToggleBtn = null;
 
       for (let i = 0; i < items.length; i++) {
         const el = items[i];
         if (el.closest && el.closest('#autodl-sniper-hud')) continue;
         if (el.closest && el.closest('table, .el-table')) continue;
-        const rawTxt = (el.textContent || '').replace(/\s+/g, ' ').trim();
-        const cleanLabel = rawTxt.replace(/\s*[\(（]\d+[\)）]\s*$/, '').trim();
-        if (!cleanLabel || cleanLabel === '全部') continue;
+        const rawTxt = readCleanNodeText(el);
+        const cleanLabel = rawTxt
+          .replace(/\s*[\(（\[]\d+[\)）\]]\s*$/, '')
+          .trim();
+        if (!cleanLabel) continue;
+        if (cleanLabel === '全部') {
+          if (!isControlDisabled(el)) fallbackToggleBtn = el;
+          continue;
+        }
         if (matchGpuModel(cleanLabel, { gpuModel: targetModel, allow4090D: false })) {
           primaryBtn = el;
         } else if (/^RTX\s*4090\s*D$/i.test(cleanLabel)) {
           btn4090D = el;
         }
       }
+      return { primaryBtn, btn4090D, fallbackToggleBtn, targetModel };
+    }
+
+    function syncGpuModelFilter() {
+      const { primaryBtn, btn4090D, targetModel } = findGpuFilterButtons();
 
       let changed = false;
       if (primaryBtn && !isControlDisabled(primaryBtn) && !isOptionActive(primaryBtn)) {
@@ -861,6 +888,76 @@
         changed = true;
       }
       return changed;
+    }
+
+    async function waitLoadingSettled(minMs, maxMs) {
+      await sleep(minMs);
+      const deadline = Date.now() + Math.max(0, maxMs - minMs);
+      while (Date.now() < deadline && hasLoadingMask()) {
+        await sleep(30);
+      }
+    }
+
+    // 当只选了 1 个监控大区时，点击已激活的同一个单选按钮不会触发 Vue/Element UI 的 change 请求；
+    // 通过借道同组相邻地区瞬切回目标区（无邻区时降级 Toggle GPU 筛选或计费按钮），强制刷新 GPU 类型库存与主机列表
+    async function forceRefreshSingleRegion(onlyTargetTab, bType) {
+      // 1. 首选：借同父容器下的相邻地区单选按钮瞬切回唯一目标区（同时刷新 GPU 类型栏余量 + 主机列表）
+      const parentGroup = onlyTargetTab.el && onlyTargetTab.el.parentElement;
+      if (parentGroup) {
+        const siblingRegions = Array.from(
+          parentGroup.querySelectorAll('.el-radio-button, .el-tabs__item, .region-item')
+        ).filter((el) => {
+          if (el === onlyTargetTab.el || isControlDisabled(el) || isOptionActive(el)) return false;
+          const txt = readCleanNodeText(el);
+          return /(?:西北|北京|重庆|内蒙|广东|芜湖|上海|南京|专区|企业区|[A-Z]区)/.test(txt);
+        });
+        if (siblingRegions.length > 0) {
+          triggerClick(siblingRegions[0]);
+          await waitLoadingSettled(65, 250);
+          const refreshedOrdered = findTargetRegionTabs().ordered;
+          const backTab = refreshedOrdered.find((t) => t.name === onlyTargetTab.name) || refreshedOrdered[0];
+          triggerClick((backTab && backTab.el) || onlyTargetTab.el);
+          await waitLoadingSettled(55, 240);
+          syncGpuModelFilter();
+          return 'REGION_BOUNCE';
+        }
+      }
+
+      // 2. 次选（页面仅 1 个地区按钮时）：切换 GPU 类型筛选（切“全部”或取消复选框后再勾回目标 GPU）
+      const gpuBtns = findGpuFilterButtons();
+      if (gpuBtns.primaryBtn && !isControlDisabled(gpuBtns.primaryBtn) && isOptionActive(gpuBtns.primaryBtn)) {
+        if (gpuBtns.fallbackToggleBtn && !isOptionActive(gpuBtns.fallbackToggleBtn)) {
+          triggerClick(gpuBtns.fallbackToggleBtn);
+          await waitLoadingSettled(55, 200);
+          syncGpuModelFilter();
+          return 'GPU_FILTER_TOGGLE';
+        }
+        if (gpuBtns.primaryBtn.classList.contains('el-checkbox')) {
+          triggerClick(gpuBtns.primaryBtn);
+          await waitLoadingSettled(55, 200);
+          syncGpuModelFilter();
+          return 'GPU_CHECKBOX_TOGGLE';
+        }
+      }
+
+      // 3. 兜底：借相邻计费按钮瞬切回目标计费方式
+      const curBilling = findBillingOption(bType).el;
+      if (curBilling && curBilling.parentElement) {
+        const siblingBillings = Array.from(
+          curBilling.parentElement.querySelectorAll('.el-radio-button, .el-radio, .el-tabs__item')
+        ).filter((el) => el !== curBilling && !isControlDisabled(el) && !isOptionActive(el));
+        if (siblingBillings.length > 0) {
+          triggerClick(siblingBillings[0]);
+          await waitLoadingSettled(60, 220);
+          const backBilling = findBillingOption(bType).el;
+          if (backBilling) triggerClick(backBilling);
+          await waitLoadingSettled(55, 220);
+          return 'BILLING_BOUNCE';
+        }
+      }
+
+      triggerClick(onlyTargetTab.el);
+      return 'FALLBACK_CLICK';
     }
 
     function findGpuAmountSection() {
@@ -1362,7 +1459,27 @@
           }
         }
 
-        if (orderedTabs.length > 0) {
+        if (orderedTabs.length === 1) {
+          const singleTab = orderedTabs[0];
+          await forceRefreshSingleRegion(singleTab, bType);
+          state.currentRegion = singleTab.name;
+          onLog(
+            '[' +
+              state.pollCount +
+              '] 【' +
+              singleTab.name +
+              '】无达标 ' +
+              config.requiredGpuCount +
+              'x ' +
+              (config.gpuModel || 'RTX 4090') +
+              ' -> 已强制刷新当前区库存与 GPU 类型',
+            'info'
+          );
+          emitState('ROTATED_REGION');
+          return 'ROTATED_REGION';
+        }
+
+        if (orderedTabs.length > 1) {
           const nextIdx = (activeTargetIdx + 1) % orderedTabs.length;
           const nextTab = orderedTabs[nextIdx];
           triggerClick(nextTab.el);
