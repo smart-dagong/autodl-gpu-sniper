@@ -180,6 +180,13 @@
         });
         let pickedFw = '';
         let pickedVer = '';
+        const baseImgInp = container.querySelector('.base-image-input');
+        if (baseImgInp) {
+          baseImgInp.addEventListener('click', () => {
+            const dropWrap = container.querySelector('.base-image-picker > div');
+            if (dropWrap) dropWrap.style.display = 'block';
+          });
+        }
         container.querySelectorAll('[data-framework]').forEach((el) => {
           el.addEventListener('click', () => { pickedFw = el.getAttribute('data-framework'); });
         });
@@ -529,6 +536,286 @@
         stopBtn.click();
         assertEqual(notifier.isAlarming(), false, '点击确认后停止响铃');
         assertEqual(breaker.getRecord().acknowledged, true, '记录已标记确认防止刷新重复报警');
+      });
+
+      // === Final Review Regression Tests ===
+      await test('test_regression_select_2gpu_ignores_stray_span2_and_aborts_when_2gpu_disabled', async () => {
+        const mock = mountMockCreatePage(sandbox, {
+          initialBilling: '包日',
+          initialRegion: '重庆A区',
+          hostsByRegion: {
+            '重庆A区': [{ hostName: '重庆308机', gpuName: 'RTX 4090', idle: 2, dailyPrice: 48.0 }]
+          }
+        });
+        // 在表格上方插入真实网页常见的步骤角标与分页页码 <span>2</span> 干扰项
+        const stray = document.createElement('div');
+        stray.className = 'stray-header-noise';
+        stray.innerHTML = '<span class="step-badge">2</span><ul class="el-pager"><li class="number"><span>2</span></li></ul>';
+        sandbox.querySelector('.mock-autodl-create').insertBefore(stray, sandbox.querySelector('.billing-section'));
+
+        const breaker1 = api.createCircuitBreaker(createMemStorage());
+        const engine1 = api.createSniperEngine({ root: sandbox, config: api.DEFAULT_CONFIG, breaker: breaker1 });
+        assertEqual(await engine1.step(), 'ORDERED');
+        assertEqual(mock.state.gpuCount, 2, '不能被页面上方无关的 <span>2</span> 骗过，必须真正点中 2 卡');
+
+        // 场景 B：当 2 卡按钮被禁用时，绝不能点中内部子 <span>2</span> 买成 1 张卡
+        const mock2 = mountMockCreatePage(sandbox, {
+          initialBilling: '包日',
+          initialRegion: '重庆A区',
+          hostsByRegion: {
+            '重庆A区': [{ hostName: '重庆309机', gpuName: 'RTX 4090', idle: 2, dailyPrice: 48.0 }]
+          }
+        });
+        const origRender = mock2.render;
+        function patchDisable2Gpu() {
+          const btn2 = sandbox.querySelector('[data-num="2"]');
+          if (btn2) {
+            btn2.classList.add('is-disabled');
+            const clone = btn2.cloneNode(true);
+            btn2.parentNode.replaceChild(clone, btn2);
+          }
+        }
+        patchDisable2Gpu();
+        sandbox.querySelectorAll('tr.el-table__row').forEach((tr) => {
+          tr.addEventListener('click', () => setTimeout(patchDisable2Gpu, 0));
+        });
+        const breaker2 = api.createCircuitBreaker(createMemStorage());
+        const engine2 = api.createSniperEngine({ root: sandbox, config: api.DEFAULT_CONFIG, breaker: breaker2 });
+        const res2 = await engine2.step();
+        assert(res2 !== 'ORDERED', '2卡按钮禁用时严禁下单买成1张卡');
+        assertEqual(mock2.state.createClickCount, 0);
+        assertEqual(breaker2.isLocked(), false, '未成功选2卡不得锁死熔断器');
+      });
+
+      await test('test_regression_footer_total_price_anchored_after_keyword', async () => {
+        assertEqual(api.parseTotalOrderPrice('扩容盘附加：￥5.00元 费用合计：￥136.00 / 日'), 136, '必须提取合计关键词后的真实总价');
+        const mock = mountMockCreatePage(sandbox, {
+          initialBilling: '包日',
+          initialRegion: '内蒙B区',
+          overrideTotalPrice: 136.00,
+          hostsByRegion: {
+            '内蒙B区': [{ hostName: '内蒙401机', gpuName: 'RTX 4090', idle: 2, dailyPrice: 48.0 }]
+          }
+        });
+        const patchPrependDiscount = () => {
+          const footer = sandbox.querySelector('.order-footer');
+          if (footer && !footer.querySelector('.coupon-prefix')) {
+            const pre = document.createElement('span');
+            pre.className = 'coupon-prefix';
+            pre.textContent = '代金券抵扣：￥5.00元 ';
+            footer.insertBefore(pre, footer.firstChild);
+          }
+        };
+        patchPrependDiscount();
+        sandbox.addEventListener('click', patchPrependDiscount, true);
+
+        const engine = api.createSniperEngine({
+          root: sandbox,
+          config: api.DEFAULT_CONFIG,
+          breaker: api.createCircuitBreaker(createMemStorage())
+        });
+        assertEqual(await engine.step(), 'ABORTED_OVER_BUDGET', '前置抵扣￥5.00不得绕过￥136超预算护栏');
+        assertEqual(mock.state.createClickCount, 0);
+      });
+
+      await test('test_regression_base_image_ignores_hidden_dropdowns_and_handles_insufficient_balance', async () => {
+        // 1. 存在隐藏的其他下拉菜单时必须跳过隐藏菜单选上可见 PyTorch
+        const mock = mountMockCreatePage(sandbox, {
+          initialBilling: '包日',
+          initialRegion: '北京B区',
+          hostsByRegion: {
+            '北京B区': [{ hostName: '北京201机', gpuName: 'RTX 4090', idle: 2, dailyPrice: 47.0 }]
+          }
+        });
+        // 让模拟镜像级联列表可见，同时在它前面插入一个隐藏的无关下拉菜单
+        const attachNoiseAndShowCascader = () => {
+          const picker = sandbox.querySelector('.base-image-picker');
+          if (picker) {
+            const hiddenMenuWrap = picker.querySelector('div');
+            if (hiddenMenuWrap) hiddenMenuWrap.style.display = 'block';
+            if (!sandbox.querySelector('.unrelated-hidden-select')) {
+              const noise = document.createElement('div');
+              noise.className = 'unrelated-hidden-select';
+              noise.style.display = 'none';
+              noise.innerHTML = '<ul class="el-select-dropdown__list"><li class="el-select-dropdown__item"><span>WrongHiddenOption</span></li></ul>';
+              sandbox.insertBefore(noise, sandbox.firstChild);
+            }
+          }
+        };
+        attachNoiseAndShowCascader();
+        sandbox.addEventListener('click', attachNoiseAndShowCascader, true);
+
+        const engine1 = api.createSniperEngine({
+          root: sandbox,
+          config: api.DEFAULT_CONFIG,
+          breaker: api.createCircuitBreaker(createMemStorage())
+        });
+        assertEqual(await engine1.step(), 'ORDERED');
+        assert(mock.state.imageName.indexOf('PyTorch') !== -1, '必须跳过 display:none 的隐藏菜单并选中可见 PyTorch');
+
+        // 2. 若镜像菜单缺失导致完全无法选上镜像，不得点击创建也不得锁死熔断器
+        mountMockCreatePage(sandbox, {
+          initialBilling: '包日',
+          initialRegion: '北京B区',
+          hostsByRegion: {
+            '北京B区': [{ hostName: '北京202机', gpuName: 'RTX 4090', idle: 2, dailyPrice: 47.0 }]
+          }
+        });
+        const wipeCascader = () => {
+          sandbox.querySelectorAll('.el-cascader-menu__list').forEach((u) => u.remove());
+        };
+        wipeCascader();
+        sandbox.addEventListener('click', wipeCascader, true);
+        const breakerNoImg = api.createCircuitBreaker(createMemStorage());
+        const engineNoImg = api.createSniperEngine({ root: sandbox, config: api.DEFAULT_CONFIG, breaker: breakerNoImg });
+        const rNoImg = await engineNoImg.step();
+        assert(rNoImg !== 'ORDERED', '镜像未选定前不得盲目下单报喜');
+        assertEqual(breakerNoImg.isLocked(), false, '镜像未选上时不得锁死熔断器');
+
+        // 3. 若点击立即创建后弹出“账户余额不足，请先充值”，不得触发 onSuccess 成功喜报且释放熔断锁
+        sandbox.innerHTML = '';
+        let falseAlarmFired = false;
+        const mockBal = mountMockCreatePage(sandbox, {
+          initialBilling: '包日',
+          initialRegion: '重庆A区',
+          imagePreselected: true,
+          hostsByRegion: {
+            '重庆A区': [{ hostName: '重庆312机', gpuName: 'RTX 4090', idle: 2, dailyPrice: 48.0 }]
+          }
+        });
+        sandbox.addEventListener('click', (e) => {
+          if (e.target && e.target.closest && e.target.closest('.create-btn')) {
+            const box = document.createElement('div');
+            box.className = 'el-message-box';
+            box.textContent = '账户余额不足，请先充值后再购买包日实例';
+            sandbox.appendChild(box);
+          }
+        });
+        const breakerBal = api.createCircuitBreaker(createMemStorage());
+        const engineBal = api.createSniperEngine({
+          root: sandbox,
+          config: api.DEFAULT_CONFIG,
+          breaker: breakerBal,
+          onSuccess: () => { falseAlarmFired = true; }
+        });
+        const rBal = await engineBal.step();
+        assertEqual(falseAlarmFired, false, '余额不足弹窗拦截时严禁谎报抢卡成功');
+        assert(rBal !== 'ORDERED', '余额不足未成交不得返回 ORDERED');
+      });
+
+      await test('test_regression_spa_transition_destroys_hud_notifier_and_no_double_webhook', () => {
+        const cfgStore = createMemStorage();
+        const lockStore = createMemStorage();
+        let webhookCalls = 0;
+        const prevGmXhr = window.GM_xmlhttpRequest;
+        window.GM_xmlhttpRequest = function () { webhookCalls++; };
+        try {
+          cfgStore.setItem(api.STORAGE_CONFIG_KEY, JSON.stringify(Object.assign({}, api.DEFAULT_CONFIG, {
+            webhookUrl: 'https://open.feishu.cn/open-apis/bot/v2/hook/mock'
+          })));
+          const breaker = api.createCircuitBreaker(lockStore);
+          const hud = api.mountHudPanel(sandbox, {
+            root: sandbox,
+            configStorage: cfgStore,
+            lockStorage: lockStore,
+            breaker,
+            silentAudio: true
+          });
+          // 模拟在 /create 抢单成功已触发一次提醒与 Webhook
+          breaker.tryAcquire({ region: '重庆A区', hostName: '308机', dailyPrice: 48, gpuCount: 2, totalPrice: 96, webhookSent: true });
+          hud.notifier.startAlarm('抢单成功', '');
+          assertEqual(hud.notifier.isAlarming(), true);
+
+          // 模拟 SPA 路由从 /create 切换至 /console/instance
+          const relay = api.transitionToInstanceRelay(sandbox, hud, {
+            breaker,
+            configStorage: cfgStore,
+            silentAudio: true
+          });
+          assertEqual(hud.notifier.isAlarming(), false, '切换至实例页时旧 HUD notifier 必须已停止销毁');
+          assert(!sandbox.querySelector('#autodl-sniper-hud'), '旧 HUD 应已从实例页移除');
+          assert(relay && relay.notifier.isAlarming(), '实例页新横幅接力响铃');
+          assertEqual(webhookCalls, 0, '已发过 Webhook 的订单跨页接力不得重复二次发送 Webhook');
+
+          // 点击横幅“我知道了（停止响铃）”后全局彻底静音
+          sandbox.querySelector('[data-action="ack-order"]').click();
+          assertEqual(relay.notifier.isAlarming(), false);
+          assertEqual(hud.notifier.isAlarming(), false);
+        } finally {
+          window.GM_xmlhttpRequest = prevGmXhr;
+        }
+      });
+
+      await test('test_regression_gpu_filter_waits_refresh_and_respects_allow4090D', async () => {
+        const mock = mountMockCreatePage(sandbox, {
+          initialBilling: '包日',
+          initialRegion: '西北B区',
+          initialGpuFilter: '全部',
+          hostsByRegion: { '西北B区': [] }
+        });
+        // 将筛选标签改为真实网页常见的带括号余量格式 "RTX 4090 (2)"
+        const patchFilterLabels = () => {
+          const b1 = sandbox.querySelector('[data-gpu="RTX 4090"] .el-checkbox__label');
+          const b2 = sandbox.querySelector('[data-gpu="RTX 4090D"] .el-checkbox__label');
+          if (b1) b1.textContent = 'RTX 4090 (2)';
+          if (b2) b2.textContent = 'RTX 4090D (4)';
+        };
+        patchFilterLabels();
+        sandbox.addEventListener('click', () => setTimeout(patchFilterLabels, 0));
+
+        const engine = api.createSniperEngine({
+          root: sandbox,
+          config: Object.assign({}, api.DEFAULT_CONFIG, { allow4090D: false }),
+          breaker: api.createCircuitBreaker(createMemStorage())
+        });
+        const r1 = await engine.step();
+        assertEqual(r1, 'SWITCHED_GPU_FILTER', '点击显卡筛选项后应等待下一拍刷新而非立刻切区');
+        assertEqual(mock.state.gpuFilter, 'RTX 4090');
+        assertEqual(mock.state.region, '西北B区', '尚未扫刷新后的表前不应切走大区');
+      });
+
+      await test('test_regression_webhook_uses_GM_xmlhttpRequest_for_cors', () => {
+        let capturedReq = null;
+        const prevGm = window.GM_xmlhttpRequest;
+        window.GM_xmlhttpRequest = function (req) { capturedReq = req; };
+        try {
+          const notifier = api.createAlarmNotifier({ silentAudio: true });
+          notifier.startAlarm('重庆A区 2x4090 已开机', 'https://open.feishu.cn/open-apis/bot/v2/hook/test123');
+          notifier.stopAlarm();
+          assert(capturedReq && capturedReq.method === 'POST', '必须优先调用 GM_xmlhttpRequest 发送跨域 Webhook');
+          assert(capturedReq.url.indexOf('feishu.cn') !== -1);
+          assert(capturedReq.data.indexOf('msg_type') !== -1);
+        } finally {
+          window.GM_xmlhttpRequest = prevGm;
+        }
+      });
+
+      await test('test_regression_daily_promo_label_and_no_radio_row_and_step_mutex', async () => {
+        // 1. 无 radio 或含“不可租”文本的主机行必须判为禁用拒绝
+        sandbox.innerHTML = '<table class="el-table"><tbody><tr class="el-table__row"><td><span>租期不足不可租 210机</span></td><td>RTX 4090</td><td>4 / 8</td><td>16核</td><td>￥45.00/日</td><td>剩余0.5天</td></tr></tbody></table>';
+        assertEqual(api.evaluateHostRow(sandbox.querySelector('tr'), api.DEFAULT_CONFIG, true).matched, false, '无可用 radio 的不可租行必须拒绝');
+
+        // 2. “包日特惠”促销角标仍能被识别并切换，且并发调两次 step() 有互斥保护
+        const mock = mountMockCreatePage(sandbox, {
+          initialBilling: '按量计费',
+          initialRegion: '西北B区',
+          imagePreselected: true,
+          hostsByRegion: {
+            '西北B区': [{ hostName: '108机', gpuName: 'RTX 4090', idle: 2, dailyPrice: 46.0 }]
+          }
+        });
+        const dailySpan = sandbox.querySelector('[data-billing="包日"] .el-radio-button__inner');
+        if (dailySpan) dailySpan.textContent = '包日特惠';
+        const engine = api.createSniperEngine({
+          root: sandbox,
+          config: api.DEFAULT_CONFIG,
+          breaker: api.createCircuitBreaker(createMemStorage())
+        });
+        assertEqual(await engine.step(), 'SWITCHED_BILLING_DAILY', '带特惠后缀的包日按钮应正常识别');
+
+        // 并发调两次 step()，第二次必须被 inFlight 锁拦截返回 STEP_IN_FLIGHT
+        const [p1, p2] = await Promise.all([engine.step(), engine.step()]);
+        assert(p1 === 'STEP_IN_FLIGHT' || p2 === 'STEP_IN_FLIGHT', '并发重入 step() 必须被互斥锁拦截');
       });
 
       summaryEl.dataset.status = failed === 0 ? 'pass' : 'fail';
