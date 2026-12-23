@@ -1307,6 +1307,24 @@
         assertEqual(await engine2.step(), 'ORDERED');
       });
 
+      await test('test_market_page_nav_tip_and_spa_boot_to_create', () => {
+        assert(api && api.bootForPathname, 'bootForPathname 未定义');
+        // 1. 用户打开算力市场 /market/list 时，脚本已注入运行并显示小巧跳转入口
+        api.bootForPathname('/market/list', sandbox);
+        const navTip = sandbox.querySelector('#autodl-sniper-nav-tip');
+        assert(navTip, '在 /market/list 算力市场页应显示前往 /create 抢卡页的引导胶囊');
+        assert(!sandbox.querySelector('#autodl-sniper-hud'), '非 /create 页不应展开完整抢卡面板');
+
+        // 2. SPA 无刷新路由切入 /create 后，自动移除引导胶囊并挂载完整 HUD 面板
+        api.bootForPathname('/create', sandbox, { silentAudio: true, configStorage: createMemStorage(), lockStorage: createMemStorage() });
+        assert(!sandbox.querySelector('#autodl-sniper-nav-tip'), '进入 /create 后移除引导胶囊');
+        assert(sandbox.querySelector('#autodl-sniper-hud'), 'SPA 跳转进入 /create 后自动挂载完整 HUD');
+
+        // 3. 切回普通首页 /home 时自动收起卸载 HUD
+        api.bootForPathname('/home', sandbox);
+        assert(!sandbox.querySelector('#autodl-sniper-hud'), '离开 /create 回到首页时自动卸载 HUD');
+      });
+
       summaryEl.dataset.status = failed === 0 ? 'pass' : 'fail';
       summaryEl.textContent = (failed === 0 ? 'ALL PASS' : 'FAILED') + ' | Passed: ' + passed + ', Failed: ' + failed;
 

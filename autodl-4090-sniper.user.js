@@ -1,11 +1,11 @@
 // ==UserScript==
 // @name         AutoDL 智能多卡监控与自动抢卡助手 (可视化配置版)
 // @namespace    https://www.autodl.com/
-// @version      2.0.1
+// @version      2.0.2
 // @description  在 AutoDL 创建实例页可视化点选目标大区、显卡型号(4090/5090/3090/A100/H800等)、同机卡数、单卡上限、轮询间隔及计费方式(按量/包日/包周/包月/包年)，自动选基础镜像下单开机占卡并持续响铃/Webhook提醒
 // @author       AutoDL GPU Sniper
-// @match        https://www.autodl.com/create*
-// @match        https://www.autodl.com/console/instance*
+// @match        https://www.autodl.com/*
+// @match        https://autodl.com/*
 // @grant        GM_notification
 // @grant        GM_xmlhttpRequest
 // @connect      *
@@ -2514,18 +2514,62 @@
   }
 
   let activeHudController = null;
-  function bootForCurrentUrl() {
-    if (typeof window === 'undefined' || typeof document === 'undefined' || !document.body) return;
-    const path = window.location.pathname || '';
+
+  function removeNavTip(hostContainer) {
+    const oldTip = hostContainer && hostContainer.querySelector('#autodl-sniper-nav-tip');
+    if (oldTip) oldTip.remove();
+  }
+
+  function mountMarketNavTip(hostContainer) {
+    if (!hostContainer || hostContainer.querySelector('#autodl-sniper-nav-tip')) return;
+    const tip = document.createElement('a');
+    tip.id = 'autodl-sniper-nav-tip';
+    tip.href = 'https://www.autodl.com/create';
+    tip.style.cssText =
+      'position:fixed;bottom:20px;right:20px;z-index:2147483640;background:#111827;color:#f9fafb;padding:9px 14px;border-radius:99px;box-shadow:0 8px 24px rgba(0,0,0,0.35);border:1px solid #3b82f6;font-family:system-ui,-apple-system,"Microsoft YaHei",sans-serif;font-size:12px;font-weight:600;text-decoration:none;display:flex;align-items:center;gap:6px;';
+    tip.textContent = '🎯 AutoDL 智能抢卡器已就绪 -> 点此进入【创建实例页】开启挂机';
+    hostContainer.appendChild(tip);
+  }
+
+  function bootForPathname(pathname, container, hudOpts) {
+    const hostContainer = container || (typeof document !== 'undefined' ? document.body : null);
+    if (!hostContainer) return;
+    const path = String(pathname || '');
+
     if (path.indexOf('/create') === 0) {
-      if (!document.getElementById('autodl-sniper-hud')) {
-        activeHudController = mountHudPanel(document.body);
+      removeNavTip(hostContainer);
+      if (!hostContainer.querySelector('#autodl-sniper-hud')) {
+        activeHudController = mountHudPanel(hostContainer, Object.assign({ root: hostContainer === document.body ? document : hostContainer }, hudOpts || {}));
       }
-    } else if (path.indexOf('/console/instance') === 0) {
+      return;
+    }
+
+    if (path.indexOf('/console/instance') === 0) {
+      removeNavTip(hostContainer);
       const prevHud = activeHudController;
       activeHudController = null;
-      transitionToInstanceRelay(document.body, prevHud);
+      transitionToInstanceRelay(hostContainer, prevHud, hudOpts);
+      return;
     }
+
+    // 其他 AutoDL 页面（如 /home、/market/list 等）：卸载完整 HUD；若在算力市场页则展示右下角直达胶囊
+    if (activeHudController) {
+      activeHudController.destroy();
+      activeHudController = null;
+    }
+    const strayHud = hostContainer.querySelector('#autodl-sniper-hud');
+    if (strayHud) strayHud.remove();
+
+    if (path.indexOf('/market') === 0) {
+      mountMarketNavTip(hostContainer);
+    } else {
+      removeNavTip(hostContainer);
+    }
+  }
+
+  function bootForCurrentUrl() {
+    if (typeof window === 'undefined' || typeof document === 'undefined' || !document.body) return;
+    bootForPathname(window.location.pathname || '', document.body);
   }
 
   const exported = {
@@ -2551,6 +2595,7 @@
     mountHudPanel,
     mountInstanceSuccessRelay,
     transitionToInstanceRelay,
+    bootForPathname,
     bootForCurrentUrl
   };
 
